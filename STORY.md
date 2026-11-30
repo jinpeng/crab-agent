@@ -114,7 +114,17 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.6.5. It works, it self-builds, and it's published.
+v0.7.0. It works, it self-builds, and it's published.
+
+v0.7.0 adds multi-model providers: a profile keeps its default `model`, and
+extra models live under `[providers.<name>.models.<id>]` — each entry may
+override `context_window` while `base_url`, `api_key`, and `mcp_allowlist`
+stay shared. A `<provider>:<model>` suffix selects a variant from the CLI
+(`crab --provider deepseek:deepseek-chat`), from `default_provider`, or from
+the TUI (`/model deepseek:deepseek-chat`); the `/models` picker lists every
+variant and preselects the one the status line actually shows. Unknown
+suffixes fail fast with the selectable models listed, so a typo never
+silently falls back to the default.
 
 v0.6.5 fixes an invisible-model bug in the `/model` flow: the `/models`
 picker and the `/model ` argument hint listed only provider profile names,
