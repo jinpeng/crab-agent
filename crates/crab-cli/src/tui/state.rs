@@ -414,7 +414,11 @@ pub fn model_picker(options: &[(String, String)], current_label: &str) -> Picker
             let provider = n.split(':').next().unwrap_or(n);
             current_label == format!("{provider}/{m}")
         })
-        .or_else(|| names.iter().position(|n| current_label.starts_with(n.as_str())))
+        .or_else(|| {
+            names
+                .iter()
+                .position(|n| current_label.starts_with(n.as_str()))
+        })
         .unwrap_or(0);
     let items: Vec<String> = options
         .iter()
@@ -548,6 +552,31 @@ impl TuiState {
             shell_seq: 0,
             model_options: Vec::new(),
             skills: Vec::new(),
+        }
+    }
+
+    /// Seed ↑-recall history from a resumed session's log (`--continue`), so
+    /// previous inputs are recallable before anything is typed this run. Only
+    /// user text counts — tool-result messages and assistant turns are not
+    /// inputs; multi-block text joins with \n, matching what a live multi-line
+    /// submit records. An empty replay (new session) is a no-op.
+    pub fn seed_history(&mut self, replay: &[crab_core::types::Message]) {
+        use crab_core::types::{ContentBlock, Role};
+        for msg in replay {
+            if msg.role != Role::User {
+                continue;
+            }
+            let texts: Vec<&str> = msg
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !texts.is_empty() {
+                self.record_history(&texts.join("\n"));
+            }
         }
     }
 
@@ -1166,7 +1195,11 @@ impl Bubble {
                 Text::from(lines)
             }
             Bubble::Tool {
-                name, args, result, full, ..
+                name,
+                args,
+                result,
+                full,
+                ..
             } => {
                 let mut lines = vec![Line::from(vec![
                     Span::styled("● ", Theme::tool_name()),
@@ -1428,6 +1461,72 @@ mod tests {
     }
 
     #[test]
+    fn seed_history_recovers_session_inputs_for_recall() {
+        use crab_core::types::{ContentBlock, Role};
+        let mut state = TuiState::new("t/m".into(), std::path::PathBuf::new(), None, None);
+        let replay = vec![
+            msg(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "first".into(),
+                }],
+            ),
+            msg(
+                Role::Assistant,
+                vec![ContentBlock::Text {
+                    text: "reply".into(),
+                }],
+            ),
+            // 工具结果消息（无 Text 块）不进历史。
+            msg(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            ),
+            // 多文本块的用户消息按 \n 拼接，与 live 提交的多行输入一致。
+            msg(
+                Role::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "second".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "line".into(),
+                    },
+                ],
+            ),
+            // 空白输入不进历史；连续重复折叠。
+            msg(Role::User, vec![ContentBlock::Text { text: "  ".into() }]),
+            msg(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "second\nline".into(),
+                }],
+            ),
+        ];
+        state.seed_history(&replay);
+        assert_eq!(
+            state.history,
+            vec!["first".to_string(), "second\nline".to_string()]
+        );
+        // ↑ 直接召回最近一条 session 输入；↓ 越过最新条目回到空草稿。
+        assert!(state.history_prev());
+        assert_eq!(state.input.text(), "second\nline");
+        assert!(state.history_prev());
+        assert_eq!(state.input.text(), "first");
+        assert!(state.history_next());
+        assert!(state.history_next());
+        assert_eq!(state.input.text(), "");
+        // 空 replay（新 session）是无操作。
+        let mut fresh = TuiState::new("t/m".into(), std::path::PathBuf::new(), None, None);
+        fresh.seed_history(&[]);
+        assert!(fresh.history.is_empty());
+    }
+
+    #[test]
     fn replay_rebuilds_user_and_assistant_bubbles() {
         use crab_core::types::{ContentBlock, Role};
         let mut state = TuiState::new("t/m".into(), std::path::PathBuf::new(), None, None);
@@ -1531,13 +1630,22 @@ mod tests {
         // 用户敲的 `!` 命令：10 行输出必须全部可见——静默截断曾把
         // `modified: README.md` 这类关键行藏掉（用户报告的 bug）。
         let mut state = TuiState::new("t/m".into(), std::path::PathBuf::new(), None, None);
-        let ten: String = (1..=10).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let ten: String = (1..=10)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         state.push_shell_result("git status", ten.clone(), false);
         let text = state.bubbles[0].to_text(80);
-        assert_eq!(text.lines.len(), 11, "header + all 10 output lines: {text:?}");
+        assert_eq!(
+            text.lines.len(),
+            11,
+            "header + all 10 output lines: {text:?}"
+        );
         for i in 1..=10 {
             assert!(
-                text.lines.iter().any(|l| l.spans.iter().any(|s| s.content == format!("line{i}"))),
+                text.lines
+                    .iter()
+                    .any(|l| l.spans.iter().any(|s| s.content == format!("line{i}"))),
                 "line{i} must be visible"
             );
         }
@@ -1557,8 +1665,15 @@ mod tests {
         };
         let text = agent.to_text(80);
         assert_eq!(text.lines.len(), 7, "header + 5 peek + 1 notice: {text:?}");
-        let notice = text.lines[6].spans.iter().map(|s| s.content.to_string()).collect::<String>();
-        assert!(notice.contains("12 more line(s)"), "5 cap-hidden + 7 truncated: {notice}");
+        let notice = text.lines[6]
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect::<String>();
+        assert!(
+            notice.contains("12 more line(s)"),
+            "5 cap-hidden + 7 truncated: {notice}"
+        );
     }
 
     #[test]

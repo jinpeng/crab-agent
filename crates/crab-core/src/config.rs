@@ -568,8 +568,8 @@ context_window = 64000
     fn unknown_model_lists_available() {
         let c = Config::from_toml(TOML_MULTI).unwrap();
         let e = env(&[]);
-        let err = resolve_credentials(&c, Some("deepseek:nope"), &|k| e.get(k).cloned())
-            .unwrap_err();
+        let err =
+            resolve_credentials(&c, Some("deepseek:nope"), &|k| e.get(k).cloned()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("nope"));
         assert!(msg.contains("deepseek-chat") && msg.contains("deepseek-flash"));

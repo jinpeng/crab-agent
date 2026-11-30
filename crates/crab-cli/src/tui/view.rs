@@ -178,7 +178,9 @@ fn draw_slash_hint(f: &mut Frame, state: &TuiState, input_area: Rect) {
                     .into_iter()
                     // The model name is the point of the list — show it in the
                     // description column (suppressed when it repeats the profile name).
-                    .map(|(n, m)| Row::Arg(n.clone(), if n == m { String::new() } else { m.clone() }))
+                    .map(|(n, m)| {
+                        Row::Arg(n.clone(), if n == m { String::new() } else { m.clone() })
+                    })
                     .collect(),
             )
         }

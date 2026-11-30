@@ -130,6 +130,9 @@ pub async fn run(cfg: &AppConfig, continue_: bool) -> Result<()> {
     for msg in &replay {
         state.replay_message(msg);
     }
+    // The same log seeds ↑-recall: previous session inputs are recallable
+    // before anything is typed this run.
+    state.seed_history(&replay);
     // Seed the token counters from the log too — the status line resumes
     // where the session left off (↑↓R/W), rather than restarting at zero.
     state.status.seed_usage(usage_totals);
@@ -1256,7 +1259,11 @@ mod tests {
         assert!(handle_key(KeyCode::Down, KeyModifiers::NONE, &mut s).is_none());
         assert_eq!(s.input.text(), "!echo hi");
         assert!(handle_key(KeyCode::Down, KeyModifiers::NONE, &mut s).is_none());
-        assert_eq!(s.input.text(), "", "draft (empty) restored past the newest entry");
+        assert_eq!(
+            s.input.text(),
+            "",
+            "draft (empty) restored past the newest entry"
+        );
         // 不再浏览时 ↓ 回落到滚动语义（返回值仍是 None，但没有 panic）。
         assert!(handle_key(KeyCode::Down, KeyModifiers::NONE, &mut s).is_none());
     }
