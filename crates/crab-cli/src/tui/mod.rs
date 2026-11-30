@@ -67,20 +67,24 @@ pub async fn run(cfg: &AppConfig, continue_: bool) -> Result<()> {
 
     // Provider profiles for the /model picker and completion, as
     // (selector, model) pairs (sorted, mock last). Each profile contributes
-    // its default model under its bare name, plus one `<name>:<model>` entry
-    // per [providers.<name>.models.<id>] variant (a variant equal to the
-    // default model is skipped — the bare name already covers it). The
-    // picker shows both columns so the actual model behind each selector is
-    // visible; SetModel and the completion insert only the selector.
+    // its default model under its bare name (skipped when the profile has no
+    // deterministic default — several `models` entries and no `model` field),
+    // plus one `<name>:<model>` entry per [providers.<name>.models.<id>]
+    // variant (a variant equal to the default is skipped — the bare name
+    // already covers it). The picker shows both columns so the actual model
+    // behind each selector is visible; SetModel and the completion insert
+    // only the selector.
     let mut model_options: Vec<(String, String)> = config
         .providers
         .iter()
         .flat_map(|(n, p)| {
-            let mut v = vec![(n.clone(), p.model.clone())];
+            let default = p.default_model();
+            let mut v: Vec<(String, String)> =
+                default.iter().map(|d| (n.clone(), d.clone())).collect();
             v.extend(
                 p.models
                     .keys()
-                    .filter(|m| *m != &p.model)
+                    .filter(|m| Some(*m) != default.as_ref())
                     .map(|m| (format!("{n}:{m}"), m.clone())),
             );
             v

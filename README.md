@@ -156,7 +156,7 @@ Provider fields:
 | field | type | notes |
 | --- | --- | --- |
 | `base_url` | string | OpenAI-compatible base URL (required) |
-| `model` | string | default model name sent to the API (required) |
+| `model` | string, optional | default model name sent to the API; required unless `models` is declared (a single `models` entry becomes the default automatically) |
 | `api_key` | string, optional | falls back to `CRAB_API_KEY` / `OPENAI_API_KEY` |
 | `context_window` | integer, optional | shown in the status line; enables "running out of window" warnings |
 | `models` | table, optional | extra selectable models; each entry may set `context_window` |

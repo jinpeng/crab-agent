@@ -13,8 +13,10 @@ pub struct ModelProfile {
 pub struct ProviderProfile {
     pub base_url: String,
     /// Default model. Selectable variants live in `models`; pick one with
-    /// `--provider <name>:<model>` or `/model <name>:<model>`.
-    pub model: String,
+    /// `--provider <name>:<model>` or `/model <name>:<model>`. May be
+    /// omitted when `models` is declared — see [`Self::default_model`].
+    #[serde(default)]
+    pub model: Option<String>,
     pub api_key: Option<String>,
     pub context_window: Option<u64>,
     /// Extra models this provider serves, keyed by model id. The default
@@ -107,13 +109,26 @@ impl Config {
 }
 
 impl ProviderProfile {
-    /// All selectable model ids: the default `model` plus every
+    /// All selectable model ids: the default `model` (when set) plus every
     /// `[providers.<name>.models.<id>]` key (sorted, deduplicated).
     pub fn known_models(&self) -> Vec<String> {
-        let mut set: std::collections::BTreeSet<String> =
-            std::iter::once(self.model.clone()).collect();
+        let mut set: std::collections::BTreeSet<String> = self.model.iter().cloned().collect();
         set.extend(self.models.keys().cloned());
         set.into_iter().collect()
+    }
+
+    /// The model a bare `<name>` selector resolves to: the explicit `model`
+    /// field, or — when it is omitted — the sole `models` entry. With several
+    /// entries and no explicit default there is no deterministic pick, so
+    /// None is returned and resolution asks for a `<name>:<model>` selector.
+    pub fn default_model(&self) -> Option<String> {
+        self.model.clone().or_else(|| {
+            if self.models.len() == 1 {
+                self.models.keys().next().cloned()
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -223,7 +238,14 @@ pub fn resolve_credentials(
         .unwrap_or_else(|| profile.base_url.clone());
     let model = get_env("CRAB_MODEL")
         .or_else(|| model_suffix.clone())
-        .unwrap_or_else(|| profile.model.clone());
+        .or_else(|| profile.default_model())
+        .ok_or_else(|| {
+            ProviderError::Network(format!(
+                "provider '{name}' has no default model: set `model` in the profile or \
+                 select one with '{name}:<model>'. available: {}",
+                profile.known_models().join(", ")
+            ))
+        })?;
     // Per-model context_window (from `[providers.<name>.models.<id>]`) beats
     // the profile-wide one when the resolved model has an entry.
     let context_window = get_env("CRAB_CONTEXT_WINDOW")
@@ -318,7 +340,7 @@ model = "qwen"
         assert_eq!(c.default_provider.as_deref(), Some("deepseek"));
         let d = c.profile("deepseek").unwrap();
         assert_eq!(d.base_url, "https://api.deepseek.com/v1");
-        assert_eq!(d.model, "deepseek-chat");
+        assert_eq!(d.model.as_deref(), Some("deepseek-chat"));
         assert_eq!(d.api_key.as_deref(), Some("sk-x"));
         assert_eq!(d.context_window, Some(128000));
         let l = c.profile("local").unwrap();
@@ -575,6 +597,54 @@ context_window = 64000
         assert!(msg.contains("deepseek-chat") && msg.contains("deepseek-flash"));
         // 空后缀（"deepseek:"）同样报错而不是静默当默认。
         assert!(resolve_credentials(&c, Some("deepseek:"), &|k| e.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn models_only_single_entry_becomes_default() {
+        // model 字段省略 + 单个 models 条目：该条目自动成为默认，
+        // 裸选择器和显式后缀解析到同一个模型。
+        let c = Config::from_toml(
+            "[providers.fusiongate]\n\
+             base_url = \"http://localhost:8080/v1\"\n\
+             api_key = \"sk-x\"\n\
+             [providers.fusiongate.models.\"openai/gpt-6-luna\"]\n\
+             context_window = 1048576\n",
+        )
+        .unwrap();
+        let e = env(&[]);
+        let r = resolve_credentials(&c, Some("fusiongate"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.model, "openai/gpt-6-luna");
+        assert_eq!(r.context_window, Some(1048576));
+        let r = resolve_credentials(&c, Some("fusiongate:openai/gpt-6-luna"), &|k| {
+            e.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(r.model, "openai/gpt-6-luna");
+    }
+
+    #[test]
+    fn models_only_multi_entry_needs_explicit_selector() {
+        // 多个 models 条目且无 model 字段：没有可确定的默认——裸选择器
+        // 报错并列出可选模型，显式后缀正常工作。
+        let c = Config::from_toml(
+            "[providers.fg]\n\
+             base_url = \"http://localhost:8080/v1\"\n\
+             api_key = \"sk-x\"\n\
+             [providers.fg.models.a]\n\
+             [providers.fg.models.b]\n",
+        )
+        .unwrap();
+        let e = env(&[]);
+        let err = resolve_credentials(&c, Some("fg"), &|k| e.get(k).cloned()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no default model"), "{msg}");
+        assert!(msg.contains('a') && msg.contains('b'), "{msg}");
+        let r = resolve_credentials(&c, Some("fg:b"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.model, "b");
+        // env 也能提供默认。
+        let e = env(&[("CRAB_MODEL", "a")]);
+        let r = resolve_credentials(&c, Some("fg"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.model, "a");
     }
 
     #[test]
