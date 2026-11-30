@@ -114,7 +114,15 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.7.1. It works, it self-builds, and it's published.
+v0.7.2. It works, it self-builds, and it's published.
+
+v0.7.2 removes a config papercut: a profile that declares
+`[providers.<name>.models.<id>]` no longer has to repeat a model id in
+`model`. A single `models` entry becomes the default automatically; with
+several entries and no explicit default, a bare `<name>` selector fails
+with the selectable models listed — pick one with `<name>:<model>` or
+`CRAB_MODEL`. The `/models` picker follows suit, listing only variant
+entries for profiles with no deterministic default.
 
 v0.7.1 makes resumed sessions feel continuous: `--continue` already replayed
 the transcript, and now the same session log seeds the input history, so ↑
