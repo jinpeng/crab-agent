@@ -119,6 +119,29 @@ fn unknown_provider_lists_available() {
 }
 
 #[test]
+fn unknown_model_suffix_lists_available() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".crab")).unwrap();
+    std::fs::write(
+        dir.path().join(".crab/config.toml"),
+        "default_provider=\"a\"\n[providers.a]\nbase_url=\"http://x\"\nmodel=\"m\"\napi_key=\"k\"\n[providers.a.models.m2]\n",
+    )
+    .unwrap();
+    let mut cmd = crab_in(&dir);
+    cmd.arg("--provider")
+        .arg("a:zzz")
+        .arg("--print")
+        .arg("hi")
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("zzz")
+                .and(predicates::str::contains("m2"))
+                .and(predicates::str::contains("unknown provider").not()),
+        );
+}
+
+#[test]
 fn config_profile_resolves_and_runs_mock_style() {
     // real provider would need network; just assert a valid profile name passes arg parsing
     // (we can't reach network here, so point at mock via a profile that maps to nothing —

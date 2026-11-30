@@ -1,12 +1,26 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Per-model overrides under `[providers.<name>.models.<model-id>]`.
+/// Everything not overridden here (base_url, api_key, mcp_allowlist) is
+/// shared with the provider profile.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModelProfile {
+    pub context_window: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ProviderProfile {
     pub base_url: String,
+    /// Default model. Selectable variants live in `models`; pick one with
+    /// `--provider <name>:<model>` or `/model <name>:<model>`.
     pub model: String,
     pub api_key: Option<String>,
     pub context_window: Option<u64>,
+    /// Extra models this provider serves, keyed by model id. The default
+    /// `model` does not need to be repeated here.
+    #[serde(default)]
+    pub models: HashMap<String, ModelProfile>,
     /// Only start these `[mcp.*]` servers for this profile (None = all).
     /// Providers with schema-size limits (e.g. Moonshot) can be kept working
     /// by excluding MCP servers that ship oversized tool schemas.
@@ -92,6 +106,17 @@ impl Config {
     }
 }
 
+impl ProviderProfile {
+    /// All selectable model ids: the default `model` plus every
+    /// `[providers.<name>.models.<id>]` key (sorted, deduplicated).
+    pub fn known_models(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> =
+            std::iter::once(self.model.clone()).collect();
+        set.extend(self.models.keys().cloned());
+        set.into_iter().collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedProvider {
     pub base_url: String,
@@ -116,6 +141,10 @@ fn resolve_threshold(file: Option<f64>, env: Option<String>) -> f64 {
 
 /// Synthesize final provider from config profile + env + CLI flag.
 /// Priority: flag > default_provider; per-field env > profile; api_key required (except mock).
+/// A provider name may carry a model suffix — `<name>:<model>` — selecting one
+/// of the profile's `models` (or its default `model`); the suffix works in the
+/// CLI flag and in `default_provider` alike. Model priority:
+/// CRAB_MODEL env > `:model` suffix > profile `model`.
 pub fn resolve_credentials(
     config: &Config,
     provider_name: Option<&str>,
@@ -160,6 +189,10 @@ pub fn resolve_credentials(
         .map(String::from)
         .or_else(|| config.default_provider.clone())
         .unwrap_or_else(|| "openai".into());
+    let (name, model_suffix) = match name.split_once(':') {
+        Some((p, m)) => (p.to_string(), Some(m.to_string())),
+        None => (name, None),
+    };
 
     let profile = config.profile(&name).ok_or_else(|| {
         let mut avail: Vec<&str> = config.providers.keys().map(String::as_str).collect();
@@ -175,12 +208,27 @@ pub fn resolve_credentials(
         ))
     })?;
 
+    if let Some(m) = &model_suffix {
+        let known = profile.known_models();
+        if !known.iter().any(|k| k == m) {
+            return Err(ProviderError::Network(format!(
+                "unknown model '{m}' for provider '{name}'. available: {}",
+                known.join(", ")
+            )));
+        }
+    }
+
     let base_url = get_env("CRAB_BASE_URL")
         .or_else(|| get_env("OPENAI_BASE_URL"))
         .unwrap_or_else(|| profile.base_url.clone());
-    let model = get_env("CRAB_MODEL").unwrap_or_else(|| profile.model.clone());
+    let model = get_env("CRAB_MODEL")
+        .or_else(|| model_suffix.clone())
+        .unwrap_or_else(|| profile.model.clone());
+    // Per-model context_window (from `[providers.<name>.models.<id>]`) beats
+    // the profile-wide one when the resolved model has an entry.
     let context_window = get_env("CRAB_CONTEXT_WINDOW")
         .and_then(|s| s.parse().ok())
+        .or_else(|| profile.models.get(&model).and_then(|m| m.context_window))
         .or(profile.context_window);
     let api_key = get_env("CRAB_API_KEY")
         .or_else(|| get_env("OPENAI_API_KEY"))
@@ -423,6 +471,123 @@ model = "qwen"
         let msg = err.to_string();
         assert!(msg.contains("nope"));
         assert!(msg.contains("deepseek") && msg.contains("local"));
+    }
+
+    const TOML_MULTI: &str = r#"
+default_provider = "deepseek"
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-flash"
+api_key = "sk-x"
+context_window = 128000
+
+[providers.deepseek.models.deepseek-chat]
+context_window = 64000
+
+[providers.deepseek.models.deepseek-reasoner]
+"#;
+
+    #[test]
+    fn parses_models_map() {
+        let c = Config::from_toml(TOML_MULTI).unwrap();
+        let p = c.profile("deepseek").unwrap();
+        assert_eq!(p.models.len(), 2);
+        assert_eq!(
+            p.models.get("deepseek-chat").unwrap().context_window,
+            Some(64000)
+        );
+        assert_eq!(
+            p.models.get("deepseek-reasoner").unwrap().context_window,
+            None
+        );
+        assert_eq!(
+            p.known_models(),
+            vec!["deepseek-chat", "deepseek-flash", "deepseek-reasoner"]
+        );
+        // 未声明 models 的 provider：known_models 只有默认 model。
+        let c = Config::from_toml(TOML).unwrap();
+        assert_eq!(c.profile("local").unwrap().known_models(), vec!["qwen"]);
+    }
+
+    #[test]
+    fn colon_suffix_selects_model() {
+        let c = Config::from_toml(TOML_MULTI).unwrap();
+        let e = env(&[]);
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-chat"), &|k| e.get(k).cloned())
+            .unwrap();
+        assert_eq!(r.provider_name, "deepseek");
+        assert_eq!(r.model, "deepseek-chat");
+        // 默认 model 不带后缀时不变。
+        let r = resolve_credentials(&c, Some("deepseek"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.model, "deepseek-flash");
+        // 后缀也可以指向默认 model 本身。
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-flash"), &|k| e.get(k).cloned())
+            .unwrap();
+        assert_eq!(r.model, "deepseek-flash");
+    }
+
+    #[test]
+    fn colon_suffix_works_in_default_provider() {
+        let c = Config::from_toml(
+            "default_provider = \"deepseek:deepseek-reasoner\"\n\
+             [providers.deepseek]\n\
+             base_url = \"https://api.deepseek.com/v1\"\n\
+             model = \"deepseek-flash\"\n\
+             api_key = \"sk-x\"\n\
+             [providers.deepseek.models.deepseek-reasoner]\n",
+        )
+        .unwrap();
+        let e = env(&[]);
+        let r = resolve_credentials(&c, None, &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.model, "deepseek-reasoner");
+    }
+
+    #[test]
+    fn per_model_context_window_overrides_profile() {
+        let c = Config::from_toml(TOML_MULTI).unwrap();
+        let e = env(&[]);
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-chat"), &|k| e.get(k).cloned())
+            .unwrap();
+        assert_eq!(r.context_window, Some(64000)); // models 条目的覆盖
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-reasoner"), &|k| {
+            e.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(r.context_window, Some(128000)); // 条目无覆盖 → 落回 profile
+        let r = resolve_credentials(&c, Some("deepseek"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.context_window, Some(128000)); // 默认 model 无条目 → profile
+        // env 仍然最高优先。
+        let e = env(&[("CRAB_CONTEXT_WINDOW", "4096")]);
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-chat"), &|k| e.get(k).cloned())
+            .unwrap();
+        assert_eq!(r.context_window, Some(4096));
+    }
+
+    #[test]
+    fn unknown_model_lists_available() {
+        let c = Config::from_toml(TOML_MULTI).unwrap();
+        let e = env(&[]);
+        let err = resolve_credentials(&c, Some("deepseek:nope"), &|k| e.get(k).cloned())
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nope"));
+        assert!(msg.contains("deepseek-chat") && msg.contains("deepseek-flash"));
+        // 空后缀（"deepseek:"）同样报错而不是静默当默认。
+        assert!(resolve_credentials(&c, Some("deepseek:"), &|k| e.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn env_model_wins_over_suffix() {
+        let c = Config::from_toml(TOML_MULTI).unwrap();
+        let e = env(&[("CRAB_MODEL", "deepseek-reasoner")]);
+        let r = resolve_credentials(&c, Some("deepseek:deepseek-chat"), &|k| e.get(k).cloned())
+            .unwrap();
+        assert_eq!(r.model, "deepseek-reasoner");
+        // env 覆盖的 model 若命中 models 条目，同样吃到 per-model 覆盖。
+        let e = env(&[("CRAB_MODEL", "deepseek-chat")]);
+        let r = resolve_credentials(&c, Some("deepseek"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.context_window, Some(64000));
     }
 
     #[test]

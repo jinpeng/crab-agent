@@ -398,16 +398,23 @@ pub fn skill_slash_line(name: &str) -> String {
     format!("/skill:{name} ")
 }
 
-/// Build the model picker overlay. `options` are (profile name, model) pairs;
-/// display items are "profile — model" so the actual model is visible (a bare
-/// profile name hides what Enter will switch to). `names` parallels the items
-/// for the Enter action. Preselects the profile the status line currently
-/// shows (its label is "provider/model").
+/// Build the model picker overlay. `options` are (selector, model) pairs —
+/// selector is a profile name or `<profile>:<model>` for a variant; display
+/// items are "selector — model" so the actual model is visible (a bare
+/// profile name hides what Enter will switch to). `names` parallels the
+/// items for the Enter action. Preselects the entry matching the status
+/// line's current "provider/model" label (variant entries resolve their
+/// provider by stripping the `:model` suffix), falling back to a
+/// provider-prefix match, then to the first entry.
 pub fn model_picker(options: &[(String, String)], current_label: &str) -> Picker {
     let names: Vec<String> = options.iter().map(|(n, _)| n.clone()).collect();
-    let current = names
+    let current = options
         .iter()
-        .position(|n| current_label.starts_with(n.as_str()))
+        .position(|(n, m)| {
+            let provider = n.split(':').next().unwrap_or(n);
+            current_label == format!("{provider}/{m}")
+        })
+        .or_else(|| names.iter().position(|n| current_label.starts_with(n.as_str())))
         .unwrap_or(0);
     let items: Vec<String> = options
         .iter()
@@ -1906,6 +1913,24 @@ mod tests {
         assert_eq!(picker.selected(), 1);
         // Unknown label falls back to the first entry.
         let picker = model_picker(&options, "unknown/model");
+        assert_eq!(picker.selected(), 0);
+    }
+
+    #[test]
+    fn model_picker_preselects_variant_by_current_label() {
+        // A `<profile>:<model>` variant shares its provider prefix with the
+        // bare profile entry; the preselect must land on the variant whose
+        // model the status line actually shows, not on the first prefix hit.
+        let options = vec![
+            ("deepseek".to_string(), "deepseek-flash".to_string()),
+            (
+                "deepseek:deepseek-chat".to_string(),
+                "deepseek-chat".to_string(),
+            ),
+        ];
+        let picker = model_picker(&options, "deepseek/deepseek-chat");
+        assert_eq!(picker.selected(), 1);
+        let picker = model_picker(&options, "deepseek/deepseek-flash");
         assert_eq!(picker.selected(), 0);
     }
 }

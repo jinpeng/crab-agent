@@ -128,14 +128,38 @@ model = "qwen"
 auto_compact_threshold = 0.8  # auto-compact above 80% of the context window; 0 disables
 ```
 
+A provider can serve several models. `model` stays the default; extra models
+live under `[providers.<name>.models.<model-id>]`, where each entry may
+override `context_window` (everything else — `base_url`, `api_key`,
+`mcp_allowlist` — is shared with the profile):
+
+```toml
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-flash"       # default
+api_key = "sk-..."
+context_window = 1048576
+
+[providers.deepseek.models.deepseek-chat]
+context_window = 64000         # per-model override
+
+[providers.deepseek.models.deepseek-reasoner]  # no overrides; inherits the profile's
+```
+
+Select a variant with a `provider:model` suffix — on the CLI
+(`crab --provider deepseek:deepseek-chat`), in `default_provider`, or in the
+TUI (`/model deepseek:deepseek-chat`; `/models` lists every variant). An
+unknown suffix is an error that lists the selectable models.
+
 Provider fields:
 
 | field | type | notes |
 | --- | --- | --- |
 | `base_url` | string | OpenAI-compatible base URL (required) |
-| `model` | string | model name sent to the API (required) |
+| `model` | string | default model name sent to the API (required) |
 | `api_key` | string, optional | falls back to `CRAB_API_KEY` / `OPENAI_API_KEY` |
 | `context_window` | integer, optional | shown in the status line; enables "running out of window" warnings |
+| `models` | table, optional | extra selectable models; each entry may set `context_window` |
 
 Resolution order: the `--provider <name>` flag wins, otherwise
 `default_provider`, otherwise `openai`. For each field, environment variables

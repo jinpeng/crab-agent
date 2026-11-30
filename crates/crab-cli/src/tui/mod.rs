@@ -66,13 +66,25 @@ pub async fn run(cfg: &AppConfig, continue_: bool) -> Result<()> {
     crate::spawn_metrics_sink(&mut agent, &provider);
 
     // Provider profiles for the /model picker and completion, as
-    // (profile name, model) pairs (sorted, mock last). The picker shows both
-    // so the actual model behind each profile is visible; SetModel and the
-    // completion insert only the name.
+    // (selector, model) pairs (sorted, mock last). Each profile contributes
+    // its default model under its bare name, plus one `<name>:<model>` entry
+    // per [providers.<name>.models.<id>] variant (a variant equal to the
+    // default model is skipped — the bare name already covers it). The
+    // picker shows both columns so the actual model behind each selector is
+    // visible; SetModel and the completion insert only the selector.
     let mut model_options: Vec<(String, String)> = config
         .providers
         .iter()
-        .map(|(n, p)| (n.clone(), p.model.clone()))
+        .flat_map(|(n, p)| {
+            let mut v = vec![(n.clone(), p.model.clone())];
+            v.extend(
+                p.models
+                    .keys()
+                    .filter(|m| *m != &p.model)
+                    .map(|m| (format!("{n}:{m}"), m.clone())),
+            );
+            v
+        })
         .collect();
     model_options.sort();
     model_options.push(("mock".to_string(), "mock".to_string()));
@@ -951,7 +963,7 @@ fn dispatch_slash(
             let _ = cmd_tx.blocking_send(UiCommand::SetModel(name));
         }
         state::SlashCommand::Model(None) => {
-            state.notice("usage: /model <name>  — or /models to pick from a list");
+            state.notice("usage: /model <name|provider:model>  — or /models to pick from a list");
         }
         state::SlashCommand::PickModel => {
             state.picker = Some(state::model_picker(model_options, &state.provider_label));
