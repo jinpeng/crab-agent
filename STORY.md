@@ -114,7 +114,15 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.7.0. It works, it self-builds, and it's published.
+v0.7.1. It works, it self-builds, and it's published.
+
+v0.7.1 makes resumed sessions feel continuous: `--continue` already replayed
+the transcript, and now the same session log seeds the input history, so ↑
+recalls previous prompts before anything is typed this run. Only user text
+blocks count — tool results and assistant turns are not inputs — and
+multi-block text joins with newlines, matching what a live multi-line submit
+records. The release also unbreaks CI: `cargo fmt --check` had been failing
+since v0.6.5 on a handful of over-wide lines.
 
 v0.7.0 adds multi-model providers: a profile keeps its default `model`, and
 extra models live under `[providers.<name>.models.<id>]` — each entry may
