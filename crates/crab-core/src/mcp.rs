@@ -1,31 +1,39 @@
-//! MCP client core (DESIGN §7): spawn stdio MCP servers, enumerate their tools,
-//! and invoke them through the permission gate.
+//! MCP client core (DESIGN §7): start stdio MCP servers or connect to remote
+//! (streamable HTTP) ones, enumerate their tools, and invoke them through the
+//! permission gate.
 //!
-//! This module owns the transport/protocol layer — one child process, one MCP
-//! session, `tools/list` + `tools/call` — and [`McpTool`], which wraps one
-//! `tools/list` entry as a local [`Tool`](crate::tool::Tool) (namespacing,
-//! schema translation, error mapping). Registering those wrappers with a
+//! This module owns the transport/protocol layer — one transport (child
+//! process or HTTP endpoint), one MCP session, `tools/list` + `tools/call` —
+//! and [`McpTool`], which wraps one `tools/list` entry as a local
+//! [`Tool`](crate::tool::Tool) (namespacing, schema translation, error
+//! mapping). Registering those wrappers with a
 //! [`ToolRegistry`](crate::tool::ToolRegistry) is the caller's job.
 //!
 //! Every `tools/call` goes through the [`PermissionGate`] so a denied call never
 //! reaches the server. Per DESIGN §6 the gate is a confirmation UX, not a
 //! security boundary: a malicious server can still do anything its process can.
 
-use crate::config::McpServerConfig;
+use crate::config::{McpServerConfig, McpTransportKind};
 use crate::gate::{PermissionGate, Prompt};
 // The crab tool trait, aliased so it coexists with rmcp's `Tool` (a listing
 // entry) in this module.
 use crate::tool::{Tool as CrabTool, ToolError};
 use async_trait::async_trait;
+use http::{HeaderName, HeaderValue};
 use rmcp::model::{CallToolRequestParams, ContentBlock, JsonObject, Tool};
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceExt};
-use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{
+    ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
+};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::process::Command;
 
-/// Max time to wait for a server's `initialize` handshake. A process that never
-/// speaks MCP must not block startup forever.
+/// Max time to wait for a server's `initialize` handshake. A process that
+/// never speaks MCP — or a remote endpoint that hangs — must not block
+/// startup forever.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Failures raised while running an MCP server.
@@ -59,15 +67,22 @@ pub enum McpError {
     /// The permission gate refused the call (or its check itself failed).
     #[error(transparent)]
     Permission(#[from] ToolError),
+    /// The server config itself is unusable: neither/both of `command` and
+    /// `url`, or a header the MCP transport owns. Kept separate from the
+    /// lifecycle errors so the user fixes the config instead of debugging a
+    /// server that was never the problem.
+    #[error("invalid config for MCP server '{server}': {message}")]
+    Config { server: String, message: String },
 }
 
-/// A live stdio MCP session with one server.
+/// A live MCP session with one server, stdio or remote HTTP.
 ///
 /// **Callers must [`shutdown`](Self::shutdown) before dropping.** Plain drop does
-/// NOT reliably kill the child process (the leak behind the "/quit leaves MCP
+/// NOT reliably kill a stdio child process (the leak behind the "/quit leaves MCP
 /// servers running" bug): the rmcp kill runs as a spawned task that exit-time
 /// teardown can starve or never poll. `shutdown()` cancels the session while the
-/// runtime is alive, which is what actually reaps the child.
+/// runtime is alive, which is what actually reaps the child (and, for a remote
+/// server, closes the HTTP session).
 pub struct McpClient {
     name: String,
     service: RunningService<RoleClient, ()>,
@@ -83,7 +98,7 @@ impl std::fmt::Debug for McpClient {
     }
 }
 
-/// Build the child process for a server config. Kept separate from
+/// Build the child process for a stdio server config. Kept separate from
 /// [`McpClient::spawn`] so the command wiring is unit-testable without spawning.
 ///
 /// Configured `env` pairs are layered on top of the inherited environment: a
@@ -91,7 +106,10 @@ impl std::fmt::Debug for McpClient {
 /// process env, and putting the value here keeps the key out of `args`, where
 /// it would show up in `ps` output and in the permission-gate prompt.
 fn spawn_command(cfg: &McpServerConfig) -> Command {
-    Command::new(&cfg.command).configure(|c| {
+    // `connect` only routes stdio configs here, so `command` is `Some`; the
+    // empty fallback keeps this infallible and the spawn error still names
+    // the server if it is somehow empty.
+    Command::new(cfg.command.as_deref().unwrap_or_default()).configure(|c| {
         c.args(&cfg.args);
         for (key, value) in &cfg.env {
             c.env(key, value);
@@ -99,7 +117,92 @@ fn spawn_command(cfg: &McpServerConfig) -> Command {
     })
 }
 
+/// Build the streamable-HTTP transport config for a remote server. Kept
+/// separate from [`McpClient::connect_http`] so header parsing and
+/// reserved-header rejection are unit-testable without a network.
+fn http_transport_config(
+    server: &str,
+    cfg: &McpServerConfig,
+) -> Result<StreamableHttpClientTransportConfig, McpError> {
+    let config_err = |message: String| McpError::Config {
+        server: server.to_string(),
+        message,
+    };
+    let url = cfg
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| config_err("remote MCP server needs a `url`".into()))?;
+
+    // rmcp owns these headers and rejects overrides at request time with an
+    // opaque per-call error; catch them at startup, where the warning still
+    // names the misconfigured server. Mirrors rmcp's RESERVED_HEADERS.
+    const RESERVED: &[&str] = &[
+        "accept",
+        "mcp-session-id",
+        "mcp-protocol-version",
+        "last-event-id",
+    ];
+
+    let mut headers = HashMap::with_capacity(cfg.headers.len());
+    for (name, value) in &cfg.headers {
+        if RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+            return Err(config_err(format!(
+                "header '{name}' is managed by the MCP transport and cannot be set in `headers`"
+            )));
+        }
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| config_err(format!("invalid header name '{name}': {e}")))?;
+        let header_value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|e| config_err(format!("invalid value for header '{name}': {e}")))?;
+        headers.insert(header_name, header_value);
+    }
+
+    Ok(StreamableHttpClientTransportConfig::with_uri(url.to_string()).custom_headers(headers))
+}
+
+/// Run the MCP `initialize` handshake over any transport, with a timeout: a
+/// peer that never completes `initialize` (e.g. `/bin/cat` waits on stdin)
+/// must not block startup forever.
+async fn handshake<T, E, A>(
+    name: &str,
+    transport: T,
+) -> Result<RunningService<RoleClient, ()>, McpError>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
+        .await
+        .map_err(|_| McpError::HandshakeTimeout {
+            server: name.to_string(),
+        })?
+        .map_err(|source| McpError::Handshake {
+            server: name.to_string(),
+            source: Box::new(source),
+        })
+}
+
 impl McpClient {
+    /// Start or connect to `cfg` — a stdio child process (`command`) or a
+    /// remote streamable-HTTP endpoint (`url`) — and complete the MCP
+    /// handshake. This is the entry point callers should use; [`Self::spawn`]
+    /// and [`Self::connect_http`] are the per-transport halves.
+    pub async fn connect(
+        name: &str,
+        cfg: &McpServerConfig,
+        gate: PermissionGate,
+    ) -> Result<Self, McpError> {
+        match cfg.transport_kind().map_err(|message| McpError::Config {
+            server: name.to_string(),
+            message,
+        })? {
+            McpTransportKind::Stdio => Self::spawn(name, cfg, gate).await,
+            McpTransportKind::Http => Self::connect_http(name, cfg, gate).await,
+        }
+    }
+
     /// Spawn `cfg` as a child process and complete the MCP handshake.
     ///
     /// Returns [`McpError::Spawn`] if the process cannot be started and
@@ -114,17 +217,25 @@ impl McpClient {
                 server: name.to_string(),
                 source,
             })?;
-        // The handshake must have a timeout: a process that isn't an MCP server (or a
-        // hung one) would otherwise block forever (e.g. /bin/cat waits on stdin).
-        let service = tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
-            .await
-            .map_err(|_| McpError::HandshakeTimeout {
-                server: name.to_string(),
-            })?
-            .map_err(|source| McpError::Handshake {
-                server: name.to_string(),
-                source: Box::new(source),
-            })?;
+        let service = handshake(name, transport).await?;
+        Ok(Self {
+            name: name.to_string(),
+            service,
+            gate,
+        })
+    }
+
+    /// Connect to a remote streamable-HTTP MCP server and complete the MCP
+    /// handshake. Configured `headers` (e.g. `Authorization`) ride on every
+    /// request; connection and protocol failures surface as handshake errors.
+    pub async fn connect_http(
+        name: &str,
+        cfg: &McpServerConfig,
+        gate: PermissionGate,
+    ) -> Result<Self, McpError> {
+        let transport =
+            StreamableHttpClientTransport::from_config(http_transport_config(name, cfg)?);
+        let service = handshake(name, transport).await?;
         Ok(Self {
             name: name.to_string(),
             service,
@@ -450,10 +561,11 @@ mod tests {
     fn helper_config() -> McpServerConfig {
         let exe = std::env::current_exe().expect("test binary path");
         McpServerConfig {
-            command: exe.to_string_lossy().into_owned(),
+            command: Some(exe.to_string_lossy().into_owned()),
             args: helper_command_args(),
             enabled: Some(true),
             env: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -462,10 +574,11 @@ mod tests {
     #[tokio::test]
     async fn spawn_missing_command_errors() {
         let cfg = McpServerConfig {
-            command: "/nonexistent/crab-mcp-server-that-is-not-here".into(),
+            command: Some("/nonexistent/crab-mcp-server-that-is-not-here".into()),
             args: vec![],
             enabled: Some(true),
             env: Default::default(),
+            ..Default::default()
         };
         let err = McpClient::spawn("bogus", &cfg, PermissionGate::auto_approve())
             .await
@@ -483,10 +596,11 @@ mod tests {
     #[tokio::test]
     async fn non_mcp_process_fails_handshake() {
         let cfg = McpServerConfig {
-            command: "/bin/cat".into(),
+            command: Some("/bin/cat".into()),
             args: vec![],
             enabled: Some(true),
             env: Default::default(),
+            ..Default::default()
         };
         let err = McpClient::spawn("cat", &cfg, PermissionGate::auto_approve())
             .await
@@ -505,10 +619,11 @@ mod tests {
     #[test]
     fn command_uses_configured_program_and_args() {
         let cfg = McpServerConfig {
-            command: "my-server".into(),
+            command: Some("my-server".into()),
             args: vec!["--flag".into(), "value".into()],
             enabled: None,
             env: Default::default(),
+            ..Default::default()
         };
         let cmd = spawn_command(&cfg);
         assert_eq!(cmd.as_std().get_program(), "my-server");
@@ -525,7 +640,7 @@ mod tests {
     #[test]
     fn command_carries_configured_env() {
         let cfg = McpServerConfig {
-            command: "my-server".into(),
+            command: Some("my-server".into()),
             args: vec![],
             enabled: None,
             env: [
@@ -534,6 +649,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
 
         let cmd = spawn_command(&cfg);
@@ -558,13 +674,217 @@ mod tests {
     #[test]
     fn command_without_env_only_inherits() {
         let cfg = McpServerConfig {
-            command: "my-server".into(),
+            command: Some("my-server".into()),
             args: vec![],
             enabled: None,
             env: Default::default(),
+            ..Default::default()
         };
         let cmd = spawn_command(&cfg);
         assert_eq!(cmd.as_std().get_envs().count(), 0);
+    }
+
+    // ---- remote (streamable HTTP) transport ----
+
+    fn remote_config(url: &str) -> McpServerConfig {
+        McpServerConfig {
+            url: Some(url.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn http_config_carries_url_and_headers() {
+        let mut cfg = remote_config("https://mcp.example.com/mcp");
+        cfg.headers
+            .insert("Authorization".into(), "Bearer tok".into());
+        cfg.headers.insert("x-tenant".into(), "acme".into());
+
+        let transport = http_transport_config("remote", &cfg).expect("valid config");
+        assert_eq!(&*transport.uri, "https://mcp.example.com/mcp");
+        assert_eq!(transport.custom_headers.len(), 2);
+        assert_eq!(
+            transport
+                .custom_headers
+                .get(&http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer tok")
+        );
+    }
+
+    /// Headers the MCP transport owns must be rejected at startup with a
+    /// message that names the server, not as an opaque error on the first
+    /// request (rmcp's own rejection point).
+    #[test]
+    fn http_config_rejects_reserved_headers() {
+        for reserved in [
+            "Accept",
+            "mcp-session-id",
+            "MCP-Protocol-Version",
+            "Last-Event-Id",
+        ] {
+            let mut cfg = remote_config("https://mcp.example.com/mcp");
+            cfg.headers.insert(reserved.into(), "x".into());
+            let err = http_transport_config("remote", &cfg).expect_err("reserved header");
+            match err {
+                McpError::Config { server, message } => {
+                    assert_eq!(server, "remote");
+                    assert!(message.contains(reserved), "got {message}");
+                }
+                other => panic!("expected Config error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn http_config_rejects_invalid_header_names() {
+        let mut cfg = remote_config("https://mcp.example.com/mcp");
+        cfg.headers.insert("bad header".into(), "x".into());
+        let err = http_transport_config("remote", &cfg).expect_err("invalid header name");
+        assert!(matches!(err, McpError::Config { .. }), "got {err:?}");
+    }
+
+    /// `connect` is the dispatching entry point: a config with neither (or
+    /// both) of `command`/`url` must fail fast as a config error naming the
+    /// server — never a spawn attempt or a network call.
+    #[tokio::test]
+    async fn connect_rejects_ambiguous_transport_configs() {
+        let neither = McpServerConfig::default();
+        let err = McpClient::connect("empty", &neither, PermissionGate::auto_approve())
+            .await
+            .expect_err("no transport configured must fail");
+        match err {
+            McpError::Config { server, .. } => assert_eq!(server, "empty"),
+            other => panic!("expected Config error, got {other:?}"),
+        }
+
+        let both = McpServerConfig {
+            command: Some("npx".into()),
+            url: Some("https://example.com/mcp".into()),
+            ..Default::default()
+        };
+        let err = McpClient::connect("both", &both, PermissionGate::auto_approve())
+            .await
+            .expect_err("both transports configured must fail");
+        assert!(matches!(err, McpError::Config { .. }), "got {err:?}");
+    }
+
+    /// Minimal streamable-HTTP MCP server as a wiremock responder: answers
+    /// each JSON-RPC POST by `method`, never issues a session id (so the
+    /// client runs stateless and no GET stream or DELETE is involved), and
+    /// accepts notifications with 202.
+    struct RemoteMcpResponder;
+
+    impl wiremock::Respond for RemoteMcpResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            use wiremock::ResponseTemplate;
+            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+                return ResponseTemplate::new(400);
+            };
+            let method = msg
+                .get("method")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default();
+            let result = match method {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": msg
+                        .pointer("/params/protocolVersion")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!("2024-11-05")),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "crab-remote-test", "version": "0.0.0" },
+                }),
+                "tools/list" => serde_json::json!({
+                    "tools": [{
+                        "name": "echo",
+                        "description": "Echo the given text back",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "text": { "type": "string" } },
+                            "required": ["text"],
+                        },
+                    }],
+                }),
+                "tools/call" => {
+                    let text = msg
+                        .pointer("/params/arguments/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "content": [{ "type": "text", "text": format!("echo: {text}") }],
+                        "isError": false,
+                    })
+                }
+                _ => return ResponseTemplate::new(202),
+            };
+            let Some(id) = msg.get("id").cloned() else {
+                return ResponseTemplate::new(202);
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }))
+        }
+    }
+
+    /// Full round trip against a remote server over real HTTP: handshake,
+    /// `tools/list`, `tools/call`, shutdown. The mock requires the configured
+    /// `Authorization` header on every request, so a client that dropped
+    /// `headers` would fail the handshake with a 404.
+    #[tokio::test]
+    async fn remote_http_round_trip_list_and_call() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(RemoteMcpResponder)
+            .mount(&server)
+            .await;
+
+        let mut cfg = remote_config(&format!("{}/mcp", server.uri()));
+        cfg.headers
+            .insert("Authorization".into(), "Bearer tok".into());
+
+        let client = McpClient::connect("remote", &cfg, PermissionGate::auto_approve())
+            .await
+            .expect("connect + handshake with remote server");
+        assert_eq!(client.name(), "remote");
+
+        let tools = client.list_tools().await.expect("tools/list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+
+        let out = client
+            .call("echo", serde_json::json!({"text": "hi"}))
+            .await
+            .expect("tools/call echo");
+        assert_eq!(out, "echo: hi");
+
+        client.shutdown().await;
+    }
+
+    /// A remote endpoint that answers HTTP but not MCP (404 on every POST)
+    /// must surface as a handshake failure, not a hang.
+    #[tokio::test]
+    async fn remote_non_mcp_endpoint_fails_handshake() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await; // no mocks mounted: 404 for everything
+        let cfg = remote_config(&format!("{}/mcp", server.uri()));
+        let err = McpClient::connect("nope", &cfg, PermissionGate::auto_approve())
+            .await
+            .expect_err("404 on initialize must fail");
+        assert!(
+            matches!(
+                err,
+                McpError::Handshake { .. } | McpError::HandshakeTimeout { .. }
+            ),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -998,10 +1318,11 @@ while True:
             pidfile.to_string_lossy().into_owned(),
         );
         let cfg = McpServerConfig {
-            command: "python3".into(),
+            command: Some("python3".into()),
             args: vec![script.to_string_lossy().into_owned()],
             enabled: Some(true),
             env,
+            ..Default::default()
         };
         Some((cfg, pidfile.to_string_lossy().into_owned()))
     }

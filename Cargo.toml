@@ -33,7 +33,8 @@ eventsource-stream = "0.2"
 dom_smoothie = "0.18"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
-rmcp = { version = "3.5", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "3.5", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+http = "1"
 
 [profile.release]
 lto = "thin"

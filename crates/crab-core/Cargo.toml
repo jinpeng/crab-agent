@@ -26,6 +26,7 @@ eventsource-stream.workspace = true
 dom_smoothie.workspace = true
 futures.workspace = true
 rmcp.workspace = true
+http.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

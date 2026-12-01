@@ -214,7 +214,7 @@ A few invariants worth knowing:
 
 External tools are attached over the [Model Context
 Protocol](https://modelcontextprotocol.io/). Add servers under `[mcp.<name>]` in
-`~/.crab/config.toml`:
+`~/.crab/config.toml` — either a **stdio** server (crab spawns the process):
 
 ```toml
 [mcp.brave]
@@ -224,29 +224,41 @@ enabled = true
 env = { BRAVE_API_KEY = "..." }
 ```
 
+or a **remote** server speaking streamable HTTP:
+
+```toml
+[mcp.linear]
+url = "https://mcp.linear.app/mcp"
+headers = { Authorization = "Bearer lin_api_..." }
+```
+
 MCP server fields:
 
 | field | type | notes |
 | --- | --- | --- |
-| `command` | string | program to spawn (required) |
-| `args` | array of strings | arguments (default: empty) |
+| `command` | string | stdio: program to spawn. Exactly one of `command` / `url` |
+| `args` | array of strings | stdio: arguments (default: empty) |
+| `url` | string | remote: streamable HTTP endpoint. Exactly one of `command` / `url` |
+| `headers` | table of string→string | remote: extra HTTP headers on every request (e.g. `Authorization`). Headers the MCP transport owns (`Accept`, `Mcp-Session-Id`, …) are rejected at startup |
 | `enabled` | boolean, optional | omitted means enabled; `false` skips the server entirely |
-| `env` | table of string→string | extra environment variables for the child process, layered **on top of** the inherited environment |
+| `env` | table of string→string | stdio: extra environment variables for the child process, layered **on top of** the inherited environment |
 
 Those `env` values are added to the child's environment rather than replacing
 it, so `PATH` and everything else still work. Putting a credential here (instead
 of baking it into `args`) also keeps it out of `ps` output and out of the
-permission prompt.
+permission prompt. The same applies to a remote server's token in `headers`:
+it goes over the wire on every request but is never part of a tool call the
+model can see.
 
 Every tool a server exposes is registered as **`<server>__<tool>`** — two
 servers may both expose `search`, and the model needs to tell them apart. A
 server named `brave` running `brave_web_search` shows up to the model as
-`brave__brave_web_search`. Several tools from one server share a single child
-process.
+`brave__brave_web_search`. Several tools from one server share a single session
+(one child process, or one HTTP session).
 
-Server startup is best-effort: a command that fails to spawn or whose
-`tools/list` fails prints a warning on stderr and is **skipped**. One broken MCP
-server never prevents `crab` from starting.
+Server startup is best-effort: a server that fails to spawn or connect, or
+whose `tools/list` fails, prints a warning on stderr and is **skipped**. One
+broken MCP server never prevents `crab` from starting.
 
 ### Node-based servers behind a proxy
 

@@ -319,10 +319,11 @@ pub fn resolve_provider(
     }
 }
 
-/// Spawn every enabled `[mcp.*]` server and register its tools into `tools`.
+/// Start (stdio) or connect to (remote HTTP) every enabled `[mcp.*]` server
+/// and register its tools into `tools`.
 ///
 /// Returns the live clients, which the caller must hold for the lifetime of the
-/// run (see [`build_agent`]). Startup is best-effort by design: a spawn or
+/// run (see [`build_agent`]). Startup is best-effort by design: a connect or
 /// `tools/list` failure warns on stderr and skips that server, so one broken
 /// server cannot keep crab from starting.
 ///
@@ -359,10 +360,10 @@ async fn attach_mcp_servers(
         if !srv.is_enabled() {
             continue;
         }
-        let client = match McpClient::spawn(name, srv, gate.clone()).await {
+        let client = match McpClient::connect(name, srv, gate.clone()).await {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("[crab] mcp server '{name}': spawn failed: {e} (skipped)");
+                eprintln!("[crab] mcp server '{name}': connect failed: {e} (skipped)");
                 continue;
             }
         };

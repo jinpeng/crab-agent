@@ -30,24 +30,65 @@ pub struct ProviderProfile {
     pub mcp_allowlist: Option<Vec<String>>,
 }
 
+/// One `[mcp.<name>]` server. Exactly one transport must be configured:
+/// `command` (stdio child process) or `url` (remote streamable HTTP endpoint).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct McpServerConfig {
-    pub command: String,
+    /// stdio transport: program to spawn.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Remote transport: streamable HTTP endpoint, e.g. `https://…/mcp`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Remote transport: extra HTTP headers sent with every request, e.g.
+    /// `Authorization = "Bearer …"`. Headers the MCP transport owns
+    /// (`Accept`, `Mcp-Session-Id`, …) are rejected at startup.
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub enabled: Option<bool>,
     /// Extra environment variables for the child process, e.g. the API key a
     /// server like Brave Search needs (`BRAVE_API_KEY`). These are added to the
-    /// inherited environment, not instead of it.
+    /// inherited environment, not instead of it. stdio-only; a remote server
+    /// has no child process.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+}
+
+/// Which transport a server config selects, resolved from `command` vs `url`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransportKind {
+    Stdio,
+    Http,
 }
 
 impl McpServerConfig {
     /// Servers are enabled unless explicitly disabled (`enabled = false`).
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    /// Resolve the transport, or explain why the config is ambiguous. Empty
+    /// strings count as unset so `command = ""` doesn't silently shadow `url`.
+    pub fn transport_kind(&self) -> Result<McpTransportKind, String> {
+        let command = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let url = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        match (command, url) {
+            (Some(_), None) => Ok(McpTransportKind::Stdio),
+            (None, Some(_)) => Ok(McpTransportKind::Http),
+            (Some(_), Some(_)) => {
+                Err("`command` and `url` are mutually exclusive; set only one".into())
+            }
+            (None, None) => {
+                Err("set `command` (stdio server) or `url` (remote HTTP server)".into())
+            }
+        }
     }
 }
 
@@ -377,15 +418,61 @@ enabled = false
         assert_eq!(c.mcp.len(), 2);
 
         let fs = c.mcp.get("filesystem").unwrap();
-        assert_eq!(fs.command, "npx");
+        assert_eq!(fs.command.as_deref(), Some("npx"));
         assert_eq!(fs.args.len(), 3);
         assert_eq!(fs.args[1], "@modelcontextprotocol/server-filesystem");
         assert!(fs.is_enabled());
+        assert_eq!(fs.transport_kind(), Ok(McpTransportKind::Stdio));
 
         let off = c.mcp.get("off").unwrap();
-        assert_eq!(off.command, "some-server");
+        assert_eq!(off.command.as_deref(), Some("some-server"));
         assert!(off.args.is_empty());
         assert!(!off.is_enabled());
+    }
+
+    #[test]
+    fn parses_remote_mcp_server() {
+        let c = Config::from_toml(
+            r#"
+[mcp.linear]
+url = "https://mcp.linear.app/mcp"
+headers = { Authorization = "Bearer lin_api_..." }
+"#,
+        )
+        .unwrap();
+
+        let linear = c.mcp.get("linear").unwrap();
+        assert_eq!(linear.url.as_deref(), Some("https://mcp.linear.app/mcp"));
+        assert_eq!(
+            linear.headers.get("Authorization").map(String::as_str),
+            Some("Bearer lin_api_...")
+        );
+        assert!(linear.command.is_none());
+        assert_eq!(linear.transport_kind(), Ok(McpTransportKind::Http));
+    }
+
+    /// A server must pick exactly one transport; both or neither is a config
+    /// error surfaced at startup (as a skip warning), not a silent guess.
+    #[test]
+    fn transport_kind_rejects_ambiguous_configs() {
+        let both = Config::from_toml(
+            r#"
+[mcp.bad]
+command = "npx"
+url = "https://example.com/mcp"
+"#,
+        )
+        .unwrap();
+        let err = both.mcp["bad"].transport_kind().unwrap_err();
+        assert!(err.contains("mutually exclusive"), "got {err}");
+
+        let neither = Config::from_toml("[mcp.empty]\nenabled = true\n").unwrap();
+        let err = neither.mcp["empty"].transport_kind().unwrap_err();
+        assert!(err.contains("`command`"), "got {err}");
+
+        // Empty strings count as unset rather than selecting a broken transport.
+        let empty = Config::from_toml("[mcp.e]\ncommand = \"\"\n").unwrap();
+        assert!(empty.mcp["e"].transport_kind().is_err());
     }
 
     #[test]
