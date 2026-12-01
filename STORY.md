@@ -114,7 +114,16 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.7.2. It works, it self-builds, and it's published.
+v0.7.3. It works, it self-builds, and it's published.
+
+v0.7.3 opens the MCP client to remote servers: `[mcp.<name>]` now takes
+`url` (a streamable HTTP endpoint) instead of `command`, with `headers`
+for credentials like `Authorization` — sent on every request, never
+shown to the model. Headers the MCP transport owns are rejected at
+startup with a message naming the server, and an unreachable server is
+warned about and skipped, exactly like a broken stdio one. Both
+transports share one handshake, one permission gate, and one shutdown
+path; the wire protocol is rmcp's reqwest/rustls transport.
 
 v0.7.2 removes a config papercut: a profile that declares
 `[providers.<name>.models.<id>]` no longer has to repeat a model id in
