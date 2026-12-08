@@ -128,6 +128,19 @@ model = "qwen"
 auto_compact_threshold = 0.8  # auto-compact above 80% of the context window; 0 disables
 ```
 
+To use the OpenAI Responses API instead of Chat Completions, set `api = "responses"`:
+
+```toml
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api = "responses"
+api_key = "sk-..."          # optional if CRAB_API_KEY / OPENAI_API_KEY is set
+```
+
+The default is `api = "chat_completions"`. Responses streaming supports text,
+function tools, token usage, and cached-input accounting.
+
 A provider can serve several models. `model` stays the default; extra models
 live under `[providers.<name>.models.<model-id>]`, where each entry may
 override `context_window` (everything else — `base_url`, `api_key`,
@@ -158,6 +171,7 @@ Provider fields:
 | `base_url` | string | OpenAI-compatible base URL (required) |
 | `model` | string, optional | default model name sent to the API; required unless `models` is declared (a single `models` entry becomes the default automatically) |
 | `api_key` | string, optional | falls back to `CRAB_API_KEY` / `OPENAI_API_KEY` |
+| `api` | string, optional | `chat_completions` (default) or `responses` |
 | `context_window` | integer, optional | shown in the status line; enables "running out of window" warnings |
 | `models` | table, optional | extra selectable models; each entry may set `context_window` |
 
@@ -168,6 +182,7 @@ beat the profile:
 | env var | overrides |
 | --- | --- |
 | `CRAB_API_KEY` / `OPENAI_API_KEY` | `api_key` |
+| `CRAB_API` | `api` (`chat_completions` or `responses`) |
 | `CRAB_BASE_URL` / `OPENAI_BASE_URL` | `base_url` |
 | `CRAB_MODEL` | `model` |
 | `CRAB_CONTEXT_WINDOW` | `context_window` |

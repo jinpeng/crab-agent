@@ -18,6 +18,9 @@ pub struct ProviderProfile {
     #[serde(default)]
     pub model: Option<String>,
     pub api_key: Option<String>,
+    /// OpenAI-compatible wire protocol. Defaults to `chat_completions`.
+    #[serde(default)]
+    pub api: Option<crate::provider::openai::OpenAiApi>,
     pub context_window: Option<u64>,
     /// Extra models this provider serves, keyed by model id. The default
     /// `model` does not need to be repeated here.
@@ -178,6 +181,7 @@ pub struct ResolvedProvider {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    pub api: crate::provider::openai::OpenAiApi,
     pub context_window: Option<u64>,
     pub provider_name: String,
     /// MCP servers to start for this profile (None = all enabled ones).
@@ -213,6 +217,7 @@ pub fn resolve_credentials(
             base_url: String::new(),
             model: "mock".into(),
             api_key: String::new(),
+            api: crate::provider::openai::OpenAiApi::ChatCompletions,
             // Mock has no profile to carry a window, but the env override
             // still applies (debugging auto-compaction with --provider mock).
             context_window: get_env("CRAB_CONTEXT_WINDOW").and_then(|s| s.parse().ok()),
@@ -229,12 +234,18 @@ pub fn resolve_credentials(
             .ok_or_else(|| {
                 ProviderError::Network("no API key: set CRAB_API_KEY / OPENAI_API_KEY".into())
             })?;
+        let api = get_env("CRAB_API")
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(ProviderError::Network)?
+            .unwrap_or_default();
         return Ok(ResolvedProvider {
             base_url: get_env("CRAB_BASE_URL")
                 .or_else(|| get_env("OPENAI_BASE_URL"))
                 .unwrap_or_else(|| "https://api.openai.com/v1".into()),
             model: get_env("CRAB_MODEL").unwrap_or_else(|| "gpt-4o-mini".into()),
             api_key,
+            api,
             context_window: get_env("CRAB_CONTEXT_WINDOW").and_then(|s| s.parse().ok()),
             provider_name: "openai".into(),
             mcp_allowlist: None,
@@ -293,6 +304,12 @@ pub fn resolve_credentials(
         .and_then(|s| s.parse().ok())
         .or_else(|| profile.models.get(&model).and_then(|m| m.context_window))
         .or(profile.context_window);
+    let api = get_env("CRAB_API")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(ProviderError::Network)?
+        .or(profile.api)
+        .unwrap_or_default();
     let api_key = get_env("CRAB_API_KEY")
         .or_else(|| get_env("OPENAI_API_KEY"))
         .or_else(|| profile.api_key.clone())
@@ -313,6 +330,7 @@ pub fn resolve_credentials(
         base_url,
         model,
         api_key,
+        api,
         context_window,
         provider_name: name,
         mcp_allowlist: profile.mcp_allowlist.clone(),
@@ -759,5 +777,43 @@ context_window = 64000
         assert_eq!(r.base_url, "http://x/v1");
         assert_eq!(r.model, "m");
         assert_eq!(r.provider_name, "openai");
+        assert_eq!(r.api, crate::provider::openai::OpenAiApi::ChatCompletions);
+    }
+
+    #[test]
+    fn responses_api_resolves_from_profile_and_env() {
+        let c = Config::from_toml(
+            "[providers.openai]\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             model = \"gpt-test\"\n\
+             api_key = \"sk-x\"\n\
+             api = \"responses\"\n",
+        )
+        .unwrap();
+        let r = resolve_credentials(&c, Some("openai"), &|_| None).unwrap();
+        assert_eq!(r.api, crate::provider::openai::OpenAiApi::Responses);
+
+        let e = env(&[("CRAB_API", "chat_completions")]);
+        let r = resolve_credentials(&c, Some("openai"), &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.api, crate::provider::openai::OpenAiApi::ChatCompletions);
+
+        let c = Config::default();
+        let e = env(&[("CRAB_API_KEY", "sk-env"), ("CRAB_API", "responses")]);
+        let r = resolve_credentials(&c, None, &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.api, crate::provider::openai::OpenAiApi::Responses);
+    }
+
+    #[test]
+    fn invalid_api_protocol_is_an_error() {
+        let c = Config::default();
+        let e = env(&[("CRAB_API_KEY", "sk-env"), ("CRAB_API", "invalid")]);
+        let err = resolve_credentials(&c, None, &|k| e.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("chat_completions"));
+        assert!(
+            Config::from_toml(
+                "[providers.openai]\nbase_url=\"http://localhost:1234/v1\"\napi=\"invalid\""
+            )
+            .is_err()
+        );
     }
 }

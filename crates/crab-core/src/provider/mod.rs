@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod auth;
 pub mod openai;
+pub mod responses;
 pub mod sse;
 
 #[derive(Debug, thiserror::Error)]

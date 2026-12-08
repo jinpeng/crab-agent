@@ -296,6 +296,7 @@ pub fn resolve_provider(
                 base_url: String::new(),
                 model: "mock".into(),
                 api_key: String::new(),
+                api: crab_core::provider::openai::OpenAiApi::ChatCompletions,
                 // Mock has no profile to carry a window, but the env override
                 // still applies (debugging auto-compaction with --provider mock).
                 context_window: std::env::var("CRAB_CONTEXT_WINDOW")
@@ -309,11 +310,10 @@ pub fn resolve_provider(
             let r =
                 crab_core::config::resolve_credentials(config, name, &|k| std::env::var(k).ok())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let provider = Box::new(OpenAiProvider::new(
-                r.base_url.clone(),
-                r.api_key.clone(),
-                r.model.clone(),
-            ));
+            let provider = Box::new(
+                OpenAiProvider::new(r.base_url.clone(), r.api_key.clone(), r.model.clone())
+                    .with_api(r.api),
+            );
             Ok((provider, r))
         }
     }

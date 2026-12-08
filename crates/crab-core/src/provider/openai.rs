@@ -1,16 +1,41 @@
 use crate::provider::sse::parse_chunk;
-use crate::provider::{Provider, ProviderError, auth::Credentials};
+use crate::provider::{Provider, ProviderError, auth::Credentials, responses};
 use crate::stream::{StreamAccumulator, StreamEvent};
 use crate::types::{AssistantTurn, Message, StopReason};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use serde::Deserialize;
+
+/// Wire protocol used by an OpenAI-compatible provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+impl std::str::FromStr for OpenAiApi {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "chat_completions" => Ok(Self::ChatCompletions),
+            "responses" => Ok(Self::Responses),
+            _ => Err(format!(
+                "invalid API protocol '{s}': expected 'chat_completions' or 'responses'"
+            )),
+        }
+    }
+}
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
     model: String,
+    api: OpenAiApi,
     max_retries: u32,
 }
 
@@ -30,6 +55,7 @@ impl OpenAiProvider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
+            api: OpenAiApi::ChatCompletions,
             max_retries: 3,
         }
     }
@@ -39,7 +65,16 @@ impl OpenAiProvider {
         self
     }
 
+    pub fn with_api(mut self, api: OpenAiApi) -> Self {
+        self.api = api;
+        self
+    }
+
     fn request_body(&self, messages: &[Message], tools: &[serde_json::Value]) -> serde_json::Value {
+        if self.api == OpenAiApi::Responses {
+            return responses::request_body(&self.model, messages, tools);
+        }
+
         let msgs: Vec<serde_json::Value> = messages.iter().flat_map(messages_to_openai).collect();
         let mut body = serde_json::json!({
             "model": self.model,
@@ -166,17 +201,14 @@ impl Provider for OpenAiProvider {
     }
 
     fn label(&self) -> &str {
-        OpenAiProvider::provider_label()
+        match self.api {
+            OpenAiApi::ChatCompletions => "openai-compatible",
+            OpenAiApi::Responses => "openai-responses",
+        }
     }
 
     fn model(&self) -> &str {
         &self.model
-    }
-}
-
-impl OpenAiProvider {
-    fn provider_label() -> &'static str {
-        "openai-compatible"
     }
 }
 
@@ -193,7 +225,11 @@ impl OpenAiProvider {
         tools: &[serde_json::Value],
         on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
     ) -> Result<AssistantTurn, ProviderError> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let path = match self.api {
+            OpenAiApi::ChatCompletions => "chat/completions",
+            OpenAiApi::Responses => "responses",
+        };
+        let url = format!("{}/{path}", self.base_url.trim_end_matches('/'));
         let resp = self
             .client
             .post(&url)
@@ -226,11 +262,35 @@ impl OpenAiProvider {
         }
 
         let mut acc = StreamAccumulator::new();
+        let mut saw_tool_use = false;
         let mut stream = resp.bytes_stream().eventsource();
         'outer: while let Some(ev) = stream.next().await {
             match ev {
                 Ok(event) => {
-                    for se in parse_chunk(&event.data)? {
+                    let events = match self.api {
+                        OpenAiApi::ChatCompletions => parse_chunk(&event.data),
+                        OpenAiApi::Responses => responses::parse_chunk(&event.data),
+                    }?;
+                    for mut se in events {
+                        if matches!(se, StreamEvent::ToolUseStart { .. }) {
+                            saw_tool_use = true;
+                        }
+                        // Responses' terminal event carries only status, not a
+                        // Chat Completions-style finish_reason. A completed
+                        // response that emitted calls must continue the tool loop.
+                        if self.api == OpenAiApi::Responses
+                            && saw_tool_use
+                            && matches!(
+                                se,
+                                StreamEvent::StreamEnd {
+                                    reason: StopReason::EndTurn
+                                }
+                            )
+                        {
+                            se = StreamEvent::StreamEnd {
+                                reason: StopReason::ToolUse,
+                            };
+                        }
                         let is_end = matches!(se, StreamEvent::StreamEnd { .. });
                         // Live-push each event before accumulating (P-A side channel).
                         if let Some(tx) = on_event {
@@ -238,7 +298,7 @@ impl OpenAiProvider {
                         }
                         acc.push(se);
                         if is_end {
-                            break 'outer; // finish_reason reached: stop consuming the stream
+                            break 'outer; // terminal event reached: stop consuming the stream
                         }
                     }
                 }
