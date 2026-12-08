@@ -114,7 +114,15 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.7.3. It works, it self-builds, and it's published.
+v0.8.0. It works, it self-builds, and it's published.
+
+v0.8.0 adds the OpenAI Responses API alongside Chat Completions. Set
+`api = "responses"` on a provider profile (or `CRAB_API=responses`) to use
+`/responses`; existing profiles remain on `chat_completions`. The streaming
+adapter handles output text, parallel function calls and argument fragments,
+round-trips function calls and their results across agent turns, and captures
+usage and cached-input tokens. Completion, truncation, and failure states feed
+the same provider-neutral stream and tool loop as the original wire protocol.
 
 v0.7.3 opens the MCP client to remote servers: `[mcp.<name>]` now takes
 `url` (a streamable HTTP endpoint) instead of `command`, with `headers`
