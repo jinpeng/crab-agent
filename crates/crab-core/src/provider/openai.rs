@@ -1,5 +1,5 @@
 use crate::provider::sse::parse_chunk;
-use crate::provider::{Provider, ProviderError, auth::Credentials, responses};
+use crate::provider::{Provider, ProviderError, anthropic, auth::Credentials, responses};
 use crate::stream::{StreamAccumulator, StreamEvent};
 use crate::types::{AssistantTurn, Message, StopReason};
 use async_trait::async_trait;
@@ -7,13 +7,15 @@ use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde::Deserialize;
 
-/// Wire protocol used by an OpenAI-compatible provider.
+/// Wire protocol used by the streaming HTTP provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiApi {
     #[default]
     ChatCompletions,
     Responses,
+    #[serde(alias = "messages")]
+    AnthropicMessages,
 }
 
 impl std::str::FromStr for OpenAiApi {
@@ -23,10 +25,33 @@ impl std::str::FromStr for OpenAiApi {
         match s {
             "chat_completions" => Ok(Self::ChatCompletions),
             "responses" => Ok(Self::Responses),
+            "anthropic_messages" | "messages" => Ok(Self::AnthropicMessages),
             _ => Err(format!(
-                "invalid API protocol '{s}': expected 'chat_completions' or 'responses'"
+                "invalid API protocol '{s}': expected 'chat_completions', 'responses' or 'anthropic_messages'"
             )),
         }
+    }
+}
+
+impl OpenAiApi {
+    pub(crate) fn defaults(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::AnthropicMessages => (
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-6",
+            ),
+            _ => ("openai", "https://api.openai.com/v1", "gpt-4o-mini"),
+        }
+    }
+
+    pub(crate) fn env(self, get: &dyn Fn(&str) -> Option<String>, field: &str) -> Option<String> {
+        let prefix = if self == Self::AnthropicMessages {
+            "ANTHROPIC"
+        } else {
+            "OPENAI"
+        };
+        get(&format!("CRAB_{field}")).or_else(|| get(&format!("{prefix}_{field}")))
     }
 }
 
@@ -41,6 +66,12 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn resolve() -> Result<Self, ProviderError> {
+        if std::env::var("CRAB_API").is_ok() {
+            let r = crate::config::resolve_credentials(&Default::default(), None, &|key| {
+                std::env::var(key).ok()
+            })?;
+            return Ok(Self::new(r.base_url, r.api_key, r.model).with_api(r.api));
+        }
         let c = Credentials::resolve()?;
         Ok(Self::new(c.base_url, c.api_key, c.model))
     }
@@ -71,6 +102,9 @@ impl OpenAiProvider {
     }
 
     fn request_body(&self, messages: &[Message], tools: &[serde_json::Value]) -> serde_json::Value {
+        if self.api == OpenAiApi::AnthropicMessages {
+            return anthropic::request_body(&self.model, messages, tools);
+        }
         if self.api == OpenAiApi::Responses {
             return responses::request_body(&self.model, messages, tools);
         }
@@ -173,9 +207,30 @@ impl Provider for OpenAiProvider {
         tools: &[serde_json::Value],
         on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
     ) -> Result<AssistantTurn, ProviderError> {
+        self.complete_with_system(messages, false, tools, on_event)
+            .await
+    }
+
+    async fn complete_with_system(
+        &self,
+        messages: &[Message],
+        system_prepended: bool,
+        tools: &[serde_json::Value],
+        on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
+    ) -> Result<AssistantTurn, ProviderError> {
+        let body = if self.api == OpenAiApi::AnthropicMessages
+            && system_prepended
+            && let Some((system, history)) = messages.split_first()
+        {
+            let mut body = self.request_body(history, tools);
+            body["system"] = serde_json::json!(system.content);
+            body
+        } else {
+            self.request_body(messages, tools)
+        };
         let mut attempt = 0u32;
         loop {
-            match self.complete_once(messages, tools, on_event).await {
+            match self.complete_once(&body, on_event).await {
                 Ok(t) => return Ok(t),
                 Err(ProviderError::Api { status, body }) if status == 429 || status >= 500 => {
                     attempt += 1;
@@ -204,6 +259,7 @@ impl Provider for OpenAiProvider {
         match self.api {
             OpenAiApi::ChatCompletions => "openai-compatible",
             OpenAiApi::Responses => "openai-responses",
+            OpenAiApi::AnthropicMessages => "anthropic-messages",
         }
     }
 
@@ -221,20 +277,25 @@ impl OpenAiProvider {
     /// retry loop above never retries once content has started (Q13).
     async fn complete_once(
         &self,
-        messages: &[Message],
-        tools: &[serde_json::Value],
+        body: &serde_json::Value,
         on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
     ) -> Result<AssistantTurn, ProviderError> {
         let path = match self.api {
             OpenAiApi::ChatCompletions => "chat/completions",
             OpenAiApi::Responses => "responses",
+            OpenAiApi::AnthropicMessages => "messages",
         };
         let url = format!("{}/{path}", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&self.request_body(messages, tools))
+        let request = self.client.post(&url);
+        let request = if self.api == OpenAiApi::AnthropicMessages {
+            request
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            request.bearer_auth(&self.api_key)
+        };
+        let resp = request
+            .json(body)
             .send()
             .await
             .map_err(|e| ProviderError::Network(format!("send: {e}")))?;
@@ -262,13 +323,15 @@ impl OpenAiProvider {
         }
 
         let mut acc = StreamAccumulator::new();
+        let mut claude = anthropic::Decoder::default();
         let mut saw_tool_use = false;
         let mut stream = resp.bytes_stream().eventsource();
-        'outer: while let Some(ev) = stream.next().await {
+        while let Some(ev) = stream.next().await {
             match ev {
                 Ok(event) => {
                     let events = match self.api {
                         OpenAiApi::ChatCompletions => parse_chunk(&event.data),
+                        OpenAiApi::AnthropicMessages => claude.parse(&event.data),
                         OpenAiApi::Responses => responses::parse_chunk(&event.data),
                     }?;
                     for mut se in events {
@@ -298,7 +361,7 @@ impl OpenAiProvider {
                         }
                         acc.push(se);
                         if is_end {
-                            break 'outer; // terminal event reached: stop consuming the stream
+                            return Ok(acc.finish()); // terminal event reached: stop consuming the stream
                         }
                     }
                 }
@@ -312,6 +375,12 @@ impl OpenAiProvider {
                     return Ok(t);
                 }
             }
+        }
+        if self.api == OpenAiApi::AnthropicMessages {
+            // EOF before message_stop must never dispatch partial tool calls.
+            acc.push(StreamEvent::StreamEnd {
+                reason: StopReason::Error,
+            });
         }
         Ok(acc.finish())
     }

@@ -684,7 +684,9 @@ impl Agent {
             *self.provider_calls.last_mut().unwrap() = request_msgs.clone();
             let call_started = std::time::Instant::now();
             let t = tokio::select! {
-                res = self.provider.complete(&request_msgs, &tool_schemas, Some(stream_tx)) => res?,
+                res = self.provider.complete_with_system(
+                    &request_msgs, !self.config.system_prompt.is_empty(), &tool_schemas, Some(stream_tx)
+                ) => res?,
                 _ = self.abort.cancelled() => {
                     let _ = self.events_tx.send(AgentEvent::Finished { reason: StopReason::Aborted });
                     return Ok(StopReason::Aborted);

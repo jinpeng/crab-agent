@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+mod anthropic;
 pub mod auth;
 pub mod openai;
 pub mod responses;
@@ -34,6 +35,18 @@ pub trait Provider: Send + Sync {
         tools: &[serde_json::Value],
         on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
     ) -> Result<AssistantTurn, ProviderError>;
+
+    /// Agent calls explicitly identify the injected first message. Providers
+    /// without a separate system field keep the original history unchanged.
+    async fn complete_with_system(
+        &self,
+        messages: &[Message],
+        _system_prepended: bool,
+        tools: &[serde_json::Value],
+        on_event: Option<&tokio::sync::broadcast::Sender<StreamEvent>>,
+    ) -> Result<AssistantTurn, ProviderError> {
+        self.complete(messages, tools, on_event).await
+    }
 
     /// Short provider label for observability (e.g. "openai-compatible", "mock").
     fn label(&self) -> &str;

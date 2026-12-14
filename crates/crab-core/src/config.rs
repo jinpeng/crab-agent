@@ -18,7 +18,7 @@ pub struct ProviderProfile {
     #[serde(default)]
     pub model: Option<String>,
     pub api_key: Option<String>,
-    /// OpenAI-compatible wire protocol. Defaults to `chat_completions`.
+    /// Provider wire protocol. Defaults to `chat_completions`.
     #[serde(default)]
     pub api: Option<crate::provider::openai::OpenAiApi>,
     pub context_window: Option<u64>,
@@ -228,26 +228,28 @@ pub fn resolve_credentials(
 
     // Backward compat: empty config + no flag -> pure env (pre-config behavior).
     if config.providers.is_empty() && provider_name.is_none() {
-        let api_key = get_env("CRAB_API_KEY")
-            .or_else(|| get_env("OPENAI_API_KEY"))
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                ProviderError::Network("no API key: set CRAB_API_KEY / OPENAI_API_KEY".into())
-            })?;
-        let api = get_env("CRAB_API")
+        let api: crate::provider::openai::OpenAiApi = get_env("CRAB_API")
             .map(|s| s.parse())
             .transpose()
             .map_err(ProviderError::Network)?
             .unwrap_or_default();
+        let (name, base, model) = api.defaults();
+        let api_key = api
+            .env(get_env, "API_KEY")
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                ProviderError::Network(format!(
+                    "no API key: set CRAB_API_KEY / {}_API_KEY",
+                    name.to_uppercase()
+                ))
+            })?;
         return Ok(ResolvedProvider {
-            base_url: get_env("CRAB_BASE_URL")
-                .or_else(|| get_env("OPENAI_BASE_URL"))
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
-            model: get_env("CRAB_MODEL").unwrap_or_else(|| "gpt-4o-mini".into()),
+            base_url: api.env(get_env, "BASE_URL").unwrap_or_else(|| base.into()),
+            model: get_env("CRAB_MODEL").unwrap_or_else(|| model.into()),
             api_key,
             api,
             context_window: get_env("CRAB_CONTEXT_WINDOW").and_then(|s| s.parse().ok()),
-            provider_name: "openai".into(),
+            provider_name: name.into(),
             mcp_allowlist: None,
         });
     }
@@ -285,8 +287,14 @@ pub fn resolve_credentials(
         }
     }
 
-    let base_url = get_env("CRAB_BASE_URL")
-        .or_else(|| get_env("OPENAI_BASE_URL"))
+    let api = get_env("CRAB_API")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(ProviderError::Network)?
+        .or(profile.api)
+        .unwrap_or_default();
+    let base_url = api
+        .env(get_env, "BASE_URL")
         .unwrap_or_else(|| profile.base_url.clone());
     let model = get_env("CRAB_MODEL")
         .or_else(|| model_suffix.clone())
@@ -304,14 +312,8 @@ pub fn resolve_credentials(
         .and_then(|s| s.parse().ok())
         .or_else(|| profile.models.get(&model).and_then(|m| m.context_window))
         .or(profile.context_window);
-    let api = get_env("CRAB_API")
-        .map(|s| s.parse())
-        .transpose()
-        .map_err(ProviderError::Network)?
-        .or(profile.api)
-        .unwrap_or_default();
-    let api_key = get_env("CRAB_API_KEY")
-        .or_else(|| get_env("OPENAI_API_KEY"))
+    let api_key = api
+        .env(get_env, "API_KEY")
         .or_else(|| profile.api_key.clone())
         .filter(|k| !k.is_empty());
     // Local endpoints (localhost/127.0.0.1) commonly need no key — allow empty there.
@@ -801,6 +803,33 @@ context_window = 64000
         let e = env(&[("CRAB_API_KEY", "sk-env"), ("CRAB_API", "responses")]);
         let r = resolve_credentials(&c, None, &|k| e.get(k).cloned()).unwrap();
         assert_eq!(r.api, crate::provider::openai::OpenAiApi::Responses);
+    }
+
+    #[test]
+    fn anthropic_credentials_are_protocol_specific() {
+        let e = env(&[
+            ("CRAB_API", "anthropic_messages"),
+            ("ANTHROPIC_API_KEY", "claude-key"),
+            ("OPENAI_API_KEY", "other-key"),
+            ("OPENAI_BASE_URL", "https://other.invalid"),
+        ]);
+        let r = resolve_credentials(&Config::default(), None, &|k| e.get(k).cloned()).unwrap();
+        assert_eq!(r.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(r.api_key, "claude-key");
+        let c = Config::from_toml(
+            r#"[providers.claude]
+            api = "messages"
+            model = "claude-test"
+            base_url = "https://gateway.invalid/v1"
+        "#,
+        )
+        .unwrap();
+        let r = resolve_credentials(&c, Some("claude"), &|k| {
+            (k != "CRAB_API").then(|| e.get(k).cloned()).flatten()
+        })
+        .unwrap();
+        assert_eq!(r.base_url, "https://gateway.invalid/v1");
+        assert_eq!(r.api_key, "claude-key");
     }
 
     #[test]

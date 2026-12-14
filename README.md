@@ -141,6 +141,24 @@ api_key = "sk-..."          # optional if CRAB_API_KEY / OPENAI_API_KEY is set
 The default is `api = "chat_completions"`. Responses streaming supports text,
 function tools, token usage, and cached-input accounting.
 
+To use the [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create),
+set `ANTHROPIC_API_KEY` in your environment and run `crab --provider claude`
+with this profile in `~/.crab/config.toml`:
+
+```toml
+[providers.claude]
+api = "anthropic_messages"
+base_url = "https://api.anthropic.com/v1"
+model = "claude-sonnet-4-6"
+```
+
+With no profiles, set `CRAB_API=anthropic_messages` and `ANTHROPIC_API_KEY`
+to use the same defaults. The client appends `/messages` to the base URL,
+sends the system prompt separately, and streams text and tool calls with
+an output limit of 8192 tokens per request. For this protocol, `ANTHROPIC_API_KEY`
+and `ANTHROPIC_BASE_URL` replace the corresponding `OPENAI_*` variables.
+Explicit `CRAB_*` overrides still take priority.
+
 A provider can serve several models. `model` stays the default; extra models
 live under `[providers.<name>.models.<model-id>]`, where each entry may
 override `context_window` (everything else — `base_url`, `api_key`,
@@ -168,10 +186,10 @@ Provider fields:
 
 | field | type | notes |
 | --- | --- | --- |
-| `base_url` | string | OpenAI-compatible base URL (required) |
+| `base_url` | string | API base URL (required) |
 | `model` | string, optional | default model name sent to the API; required unless `models` is declared (a single `models` entry becomes the default automatically) |
-| `api_key` | string, optional | falls back to `CRAB_API_KEY` / `OPENAI_API_KEY` |
-| `api` | string, optional | `chat_completions` (default) or `responses` |
+| `api_key` | string, optional | environment keys take priority |
+| `api` | string, optional | `chat_completions` (default), `responses`, or `anthropic_messages` (alias `messages`) |
 | `context_window` | integer, optional | shown in the status line; enables "running out of window" warnings |
 | `models` | table, optional | extra selectable models; each entry may set `context_window` |
 
@@ -182,7 +200,7 @@ beat the profile:
 | env var | overrides |
 | --- | --- |
 | `CRAB_API_KEY` / `OPENAI_API_KEY` | `api_key` |
-| `CRAB_API` | `api` (`chat_completions` or `responses`) |
+| `CRAB_API` | `api` (`chat_completions`, `responses`, or `anthropic_messages`) |
 | `CRAB_BASE_URL` / `OPENAI_BASE_URL` | `base_url` |
 | `CRAB_MODEL` | `model` |
 | `CRAB_CONTEXT_WINDOW` | `context_window` |
