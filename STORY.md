@@ -114,6 +114,13 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
+v0.9.0 adds on-demand MCP discovery to the TUI and print mode. Set
+`mcp_loading = "on_demand"` on a provider profile. The model can search
+a server's catalog with `mcp_search` and use matching tools on its next
+request. Connections are reused across turns, while each user turn starts
+with an empty selection. The default schema budget is 32 KiB. Use
+`crab trace` to inspect the bytes sent. Existing profiles keep eager loading.
+
 v0.8.1 adds the Anthropic Messages API. Set `api = "anthropic_messages"`
 on a provider profile or use `CRAB_API=anthropic_messages`. The client
 sends a separate system prompt, streams text and tool arguments, and
