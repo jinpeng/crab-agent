@@ -243,6 +243,10 @@ impl McpClient {
         })
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.service.is_closed() || self.service.peer().is_transport_closed()
+    }
+
     /// Configured server name (the key under `[mcp.*]`).
     pub fn name(&self) -> &str {
         &self.name
@@ -423,7 +427,7 @@ fn render_content(content: &[ContentBlock]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rmcp::model::CallToolResult;
     use std::io::{BufRead, IsTerminal, Write};
@@ -558,7 +562,7 @@ mod tests {
         }
     }
 
-    fn helper_config() -> McpServerConfig {
+    pub(crate) fn helper_config() -> McpServerConfig {
         let exe = std::env::current_exe().expect("test binary path");
         McpServerConfig {
             command: Some(exe.to_string_lossy().into_owned()),

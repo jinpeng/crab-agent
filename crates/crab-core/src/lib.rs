@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod compact;
 pub mod config;
+pub mod discovery;
 pub mod gate;
 pub mod lesson;
 pub mod mcp;

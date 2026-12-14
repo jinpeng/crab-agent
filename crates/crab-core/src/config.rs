@@ -1,6 +1,14 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoading {
+    #[default]
+    Eager,
+    OnDemand,
+}
+
 /// Per-model overrides under `[providers.<name>.models.<model-id>]`.
 /// Everything not overridden here (base_url, api_key, mcp_allowlist) is
 /// shared with the provider profile.
@@ -11,6 +19,9 @@ pub struct ModelProfile {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ProviderProfile {
+    #[serde(default)]
+    pub mcp_loading: McpLoading,
+    pub mcp_schema_budget_bytes: Option<usize>,
     pub base_url: String,
     /// Default model. Selectable variants live in `models`; pick one with
     /// `--provider <name>:<model>` or `/model <name>:<model>`. May be
@@ -37,6 +48,8 @@ pub struct ProviderProfile {
 /// `command` (stdio child process) or `url` (remote streamable HTTP endpoint).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct McpServerConfig {
+    /// Operator-provided hint for choosing a server before connecting.
+    pub summary: Option<String>,
     /// stdio transport: program to spawn.
     #[serde(default)]
     pub command: Option<String>,
@@ -118,7 +131,15 @@ pub enum ConfigError {
 
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self, ConfigError> {
-        toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))
+        let config: Self = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        for (name, p) in &config.providers {
+            if p.mcp_schema_budget_bytes.is_some_and(|n| n < 4096) {
+                return Err(ConfigError::Parse(format!(
+                    "providers.{name}.mcp_schema_budget_bytes must be at least 4096"
+                )));
+            }
+        }
+        Ok(config)
     }
 
     /// Effective auto-compaction threshold: env > config file > 0.8 default
@@ -844,5 +865,28 @@ context_window = 64000
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod loading_tests {
+    use super::*;
+    #[test]
+    fn loading_is_opt_in_and_budget_is_validated() {
+        let parse = |fields: &str| {
+            Config::from_toml(&format!(
+                "[providers.p]\nbase_url='http://localhost'\n{fields}"
+            ))
+        };
+        assert_eq!(
+            parse("").unwrap().providers["p"].mcp_loading,
+            McpLoading::Eager
+        );
+        assert_eq!(
+            parse("mcp_loading='on_demand'").unwrap().providers["p"].mcp_loading,
+            McpLoading::OnDemand
+        );
+        assert!(parse("mcp_loading='unknown'").is_err());
+        assert!(parse("mcp_schema_budget_bytes=4095").is_err());
     }
 }

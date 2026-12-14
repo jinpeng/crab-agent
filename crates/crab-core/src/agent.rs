@@ -1,3 +1,4 @@
+use crate::discovery::{McpManager, SEARCH, Selection};
 use crate::provider::{Provider, ProviderError};
 use crate::session::{Session, SessionEntry};
 use crate::tool::ToolRegistry;
@@ -97,10 +98,8 @@ pub struct AgentConfig {
     pub auto_compact_threshold: f64,
     /// Compactions replayed from the session log at --continue.
     pub compactions: Vec<crate::compact::AppliedCompaction>,
-    /// Per-provider MCP allowlist, re-applied at every request: servers are
-    /// spawned once at startup, but the *advertised* tool set must follow the
-    /// active provider — `/model`-switching to a capped provider (Moonshot)
-    /// must not send another profile's MCP schemas. None = advertise all.
+    /// Filter statically registered MCP tools. The dynamic manager applies
+    /// the same profile policy before opening or advertising any servers.
     pub mcp_allowlist: Option<Vec<String>>,
 }
 
@@ -151,6 +150,7 @@ pub enum AgentEvent {
 }
 
 pub struct Agent {
+    mcp: Option<McpManager>,
     provider: Box<dyn Provider>,
     tools: ToolRegistry,
     session: Session,
@@ -200,6 +200,7 @@ impl Agent {
             );
         }
         Self {
+            mcp: None,
             provider,
             tools,
             session,
@@ -237,6 +238,20 @@ impl Agent {
     /// runs (e.g. the TUI's `/model`); must NOT be called while `run` holds `&mut self`.
     pub fn set_provider(&mut self, provider: Box<dyn Provider>) {
         self.provider = provider;
+    }
+
+    pub fn set_mcp_manager(&mut self, manager: McpManager) {
+        self.mcp = Some(manager);
+    }
+
+    pub async fn shutdown_mcp(&mut self) {
+        if let Some(mut manager) = self.mcp.take() {
+            manager.shutdown().await;
+        }
+    }
+
+    pub fn set_context_window(&mut self, window: Option<u64>) {
+        self.config.context_window = window;
     }
 
     /// /model 切换 provider 时同步它的 mcp_allowlist（见 AgentConfig 字段注释）。
@@ -641,6 +656,7 @@ impl Agent {
         self.record(user.clone())?;
         self.history.push(user);
 
+        let mut selection = Selection::default();
         for turn in 0usize.. {
             // Tool results from the prior turn are already recorded (Q11), so aborting
             // here cannot leave an orphan tool_use. Check before the next model call.
@@ -662,7 +678,16 @@ impl Agent {
             // Race the model call against abort (Q11 cancel-safety): if abort fires
             // mid-stream, drop the call (a kill_on_drop-style cancel) and persist what
             // we already have. Tool results from prior turns are already recorded.
-            let tool_schemas = self.request_schemas();
+            let mut tool_schemas = self.request_schemas();
+            let generation = self.mcp.as_ref().map_or(0, McpManager::generation);
+            if let Some(manager) = &self.mcp {
+                let extra = manager.schemas(&selection);
+                let stats = manager.stats(&extra, &selection);
+                tool_schemas.extend(extra);
+                if let Some(stats) = stats {
+                    self.obs(run_id, stats);
+                }
+            }
             // Inject system prompt as the first message for THIS call only (not history).
             // The history goes through the compaction view: full fidelity stays in
             // the log; the provider sees the compressed view.
@@ -749,6 +774,7 @@ impl Agent {
             }
 
             let mut results: Vec<ContentBlock> = Vec::new();
+            let mut first_search = true;
             for block in &msg.content {
                 if let ContentBlock::ToolUse { id, name, input } = block {
                     let _ = self.events_tx.send(AgentEvent::ToolCallStarted {
@@ -757,7 +783,29 @@ impl Agent {
                     });
                     let tool_started = std::time::Instant::now();
                     let bytes_in = input.to_string().len() as u64;
-                    let (content, is_error) = match self.tools.execute(name, input.clone()).await {
+                    // Authorize only against the immutable list sent on this request.
+                    // A search never authorizes a sibling call in the same response.
+                    let advertised = tool_schemas.iter().any(|s| s["name"] == *name);
+                    let result = if self.abort.is_cancelled() {
+                        Err(crate::tool::ToolError::Exec("cancelled".into()))
+                    } else if !advertised {
+                        Err(crate::tool::ToolError::UnknownTool(name.clone()))
+                    } else if name == SEARCH
+                        && let Some(manager) = &mut self.mcp
+                    {
+                        let first = std::mem::take(&mut first_search);
+                        manager
+                            .search(input.clone(), &mut selection, first, &self.abort)
+                            .await
+                            .map_err(crate::tool::ToolError::Exec)
+                    } else if name.contains("__")
+                        && let Some(manager) = &self.mcp
+                    {
+                        manager.invoke(name, input.clone(), generation).await
+                    } else {
+                        self.tools.execute(name, input.clone()).await
+                    };
+                    let (content, is_error) = match result {
                         Ok(r) => (r, false),
                         Err(e) => (e.to_string(), true),
                     };

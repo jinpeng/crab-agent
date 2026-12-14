@@ -156,12 +156,8 @@ fn spawn_metrics_sink(
 
 async fn run_print(cli: &Cli, prompt: String) -> anyhow::Result<()> {
     let cfg = app::AppConfig::from(cli);
-    // `startup.mcp_clients` holds the live MCP child processes (see `Startup`): it must
-    // outlive the run below, so it is bound here rather than dropped inside `build_agent`.
     let startup = app::build_agent(&cfg, cli.continue_, None).await?;
     let mut agent = startup.agent;
-    // Holds the live MCP child processes for the whole run (see app::build_agent).
-    let mcp = startup.mcp_clients;
     spawn_metrics_sink(&mut agent, &startup.resolved);
     let rx = agent.subscribe();
     // Render until the channel closes, not until `Finished`: the run loop and the
@@ -169,11 +165,8 @@ async fn run_print(cli: &Cli, prompt: String) -> anyhow::Result<()> {
     // still be enqueued after `Finished` (and after the renderer read it).
     let render = tokio::spawn(render::render_events_until_closed(rx));
     let reason = agent.run(prompt).await;
-    // Dropping the agent releases the registry's Arc<McpClient> clones; only then
-    // can shutdown_mcp take sole ownership and reap the MCP children while the
-    // runtime is alive.
+    agent.shutdown_mcp().await;
     drop(agent);
-    app::shutdown_mcp(mcp).await;
     // Dropping the agent also drops the channel's last sender (`run` already
     // finished and awaited its own bridge sender), which lets the renderer drain
     // everything that was buffered and then exit. Await it on both paths — on the

@@ -16,16 +16,10 @@ pub fn request_body(
         "stream": true,
     });
     if !tools.is_empty() {
-        body["tools"] = serde_json::Value::Array(
-            tools
-                .iter()
-                .map(|schema| {
-                    let mut tool = schema.clone();
-                    tool["type"] = serde_json::Value::String("function".into());
-                    tool
-                })
-                .collect(),
-        );
+        body["tools"] = tools
+            .iter()
+            .map(|s| super::openai::OpenAiApi::Responses.wire_tool(s))
+            .collect();
     }
     body
 }

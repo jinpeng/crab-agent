@@ -48,12 +48,9 @@ pub async fn run(cfg: &AppConfig, continue_: bool) -> Result<()> {
 
     // Build agent with our confirmer
     let startup = build_agent(cfg, continue_, Some(bridge.confirmer())).await?;
-    // `mcp_clients` must stay alive for the whole run (drop = kill the child
-    // processes), so it is bound explicitly. `skills` feeds the TUI's /skill command.
     let crate::app::Startup {
         mut agent,
         resolved: provider,
-        mcp_clients: _mcp,
         gate,
         config,
         skills,
@@ -167,125 +164,124 @@ pub async fn run(cfg: &AppConfig, continue_: bool) -> Result<()> {
     let forward_handle = tokio::spawn(forward_agent_events(agent_rx, forward_tx));
 
     // Setup terminal
-    terminal::enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let result: Result<()> = async {
+        terminal::enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
 
-    // A 0x0 (or sub-minimum) terminal renders an empty screen and looks frozen.
-    // Bail with a clear message instead of silently drawing nothing.
-    let (w, h) = terminal::size()?;
-    if w < 10 || h < 5 {
-        execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
-        terminal::disable_raw_mode()?;
-        anyhow::bail!("terminal too small ({w}x{h}); need at least 10x5");
-    }
+        // A 0x0 (or sub-minimum) terminal renders an empty screen and looks frozen.
+        // Bail with a clear message instead of silently drawing nothing.
+        let (w, h) = terminal::size()?;
+        if w < 10 || h < 5 {
+            execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
+            terminal::disable_raw_mode()?;
+            anyhow::bail!("terminal too small ({w}x{h}); need at least 10x5");
+        }
 
-    // Guard to restore terminal on drop (panic-safe)
-    let _guard = scopeguard::guard((), |_| {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-    });
+        // Guard to restore terminal on drop (panic-safe)
+        let _guard = scopeguard::guard((), |_| {
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        });
 
-    // Run the TUI loop in spawn_blocking (synchronous terminal I/O)
-    let tick_rate = Duration::from_millis(50);
-    let tui_cmd_tx = cmd_tx.clone();
+        // Run the TUI loop in spawn_blocking (synchronous terminal I/O)
+        let tick_rate = Duration::from_millis(50);
+        let tui_cmd_tx = cmd_tx.clone();
 
-    let mut tui_handle = tokio::task::spawn_blocking(move || {
-        run_tui_loop(
-            &mut terminal,
-            state,
-            ui_rx,
-            tui_cmd_tx,
-            tick_rate,
-            model_options,
-            skills,
-        )
-    });
+        let mut tui_handle = tokio::task::spawn_blocking(move || {
+            run_tui_loop(
+                &mut terminal,
+                state,
+                ui_rx,
+                tui_cmd_tx,
+                tick_rate,
+                model_options,
+                skills,
+            )
+        });
 
-    // Async command handler - runs agent runs and processes commands
-    'outer: loop {
-        tokio::select! {
-            // Receive commands from TUI
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    UiCommand::Submit(first) => {
-                        // Run the agent. Commands arriving mid-run are queued,
-                        // not dropped — typing /model (or the next prompt)
-                        // while the agent works must still take effect once
-                        // the run finishes.
-                        let mut next: Option<String> = Some(first);
-                        while let Some(text) = next.take() {
-                            let abort = agent.abort_token();
-                            let mut pending: Vec<UiCommand> = Vec::new();
-                            {
-                                let run = agent.run(text);
-                                tokio::pin!(run);
-                                loop {
-                                    tokio::select! {
-                                        r = &mut run => {
-                                            if let Err(e) = r {
-                                                let _ = err_tx.send(UiEvent::Error(e.to_string()));
+        // Async command handler - runs agent runs and processes commands
+        'outer: loop {
+            tokio::select! {
+                // Receive commands from TUI
+                Some(cmd) = cmd_rx.recv() => {
+                    match cmd {
+                        UiCommand::Submit(first) => {
+                            // Run the agent. Commands arriving mid-run are queued,
+                            // not dropped — typing /model (or the next prompt)
+                            // while the agent works must still take effect once
+                            // the run finishes.
+                            let mut next: Option<String> = Some(first);
+                            while let Some(text) = next.take() {
+                                let abort = agent.abort_token();
+                                let mut pending: Vec<UiCommand> = Vec::new();
+                                {
+                                    let run = agent.run(text);
+                                    tokio::pin!(run);
+                                    loop {
+                                        tokio::select! {
+                                            r = &mut run => {
+                                                if let Err(e) = r {
+                                                    let _ = err_tx.send(UiEvent::Error(e.to_string()));
+                                                }
+                                                break;
                                             }
-                                            break;
-                                        }
-                                        Some(cmd) = cmd_rx.recv() => {
-                                            if matches!(cmd, UiCommand::Abort) {
-                                                abort.cancel();
-                                            } else {
-                                                pending.push(cmd);
+                                            Some(cmd) = cmd_rx.recv() => {
+                                                if matches!(cmd, UiCommand::Abort) {
+                                                    abort.cancel();
+                                                } else {
+                                                    pending.push(cmd);
+                                                }
                                             }
+                                            else => break,
                                         }
-                                        else => break,
                                     }
-                                }
-                            } // run dropped here: the &mut agent borrow ends
-                            for cmd in pending {
-                                match cmd {
-                                    // A queued prompt runs next, in order.
-                                    UiCommand::Submit(text) => next = Some(text),
-                                    UiCommand::Quit => break 'outer,
-                                    other => {
-                                        handle_command(
-                                            other, &mut agent, &gate, &config, &ui_tx, &err_tx,
-                                            &mut cmd_rx,
-                                        )
-                                        .await;
+                                } // run dropped here: the &mut agent borrow ends
+                                for cmd in pending {
+                                    match cmd {
+                                        // A queued prompt runs next, in order.
+                                        UiCommand::Submit(text) => next = Some(text),
+                                        UiCommand::Quit => break 'outer,
+                                        other => {
+                                            handle_command(
+                                                other, &mut agent, &gate, &config, &ui_tx, &err_tx,
+                                                &mut cmd_rx,
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    other => {
-                        if handle_command(other, &mut agent, &gate, &config, &ui_tx, &err_tx, &mut cmd_rx).await
-                        {
-                            break;
+                        other => {
+                            if handle_command(other, &mut agent, &gate, &config, &ui_tx, &err_tx, &mut cmd_rx).await
+                            {
+                                break;
+                            }
                         }
                     }
                 }
+                // TUI loop ended
+                res = &mut tui_handle => {
+                    res??; // Propagate error from TUI loop
+                    break;
+                }
+                else => break,
             }
-            // TUI loop ended
-            res = &mut tui_handle => {
-                res??; // Propagate error from TUI loop
-                break;
-            }
-            else => break,
         }
-    }
 
+        Ok(())
+    }.await;
     // Cleanup
     if std::env::var("CRAB_DEBUG_CMD").is_ok() {
         eprintln!("[dbg] async: outer loop broken, cleaning up");
     }
     forward_handle.abort();
     let _ = forward_handle.await;
-    // Reap the MCP children while the runtime is alive (plain drop leaks them —
-    // the /quit bug). The agent must go first: its tool registry holds Arc clones
-    // of every client, so shutdown_mcp can only take sole ownership afterwards.
-    drop(agent);
-    crate::app::shutdown_mcp(_mcp).await;
-    Ok(())
+    agent.shutdown_mcp().await;
+    result
 }
 
 /// Forward agent events to the UI channel until the agent is dropped.
@@ -345,7 +341,7 @@ enum UiEvent {
         reply: std::sync::mpsc::Sender<Decision>,
     },
     YoloChanged(bool),
-    ModelChanged(String),
+    ModelChanged(String, Option<u64>),
     /// Updated git branch for the status line (from the 2s refresher task).
     BranchChanged(Option<String>),
     /// A notice produced by the async side (e.g. "nothing to compact").
@@ -444,22 +440,14 @@ async fn handle_command(
         UiCommand::SetModel(name) => {
             match crate::app::resolve_provider(config, Some(&name)) {
                 Ok((new_provider, resolved)) => {
+                    agent.shutdown_mcp().await;
+                    let manager = crate::app::build_mcp(config, gate.clone(), &resolved).await;
                     agent.set_provider(new_provider);
-                    // allowlist 是 spawn 时的一阶约束，也是请求时的二阶约束：
-                    // 切到带 allowlist 的 provider（如 Moonshot 系的 kimi）必须
-                    // 同步过滤广告给模型的 MCP 工具，否则上个 profile spawn 的
-                    // 大 schema server（如 rea 3.4MB/207 tools）会随请求发过去。
                     agent.set_mcp_allowlist(resolved.mcp_allowlist.clone());
-                    let excluded = agent.excluded_mcp_servers();
-                    if !excluded.is_empty() {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "{name}: not advertising tools from mcp servers: {} \
-                             (still running; adjust mcp_allowlist to change)",
-                            excluded.join(", ")
-                        )));
-                    }
+                    agent.set_context_window(resolved.context_window);
+                    agent.set_mcp_manager(manager);
                     let label = format!("{}/{}", resolved.provider_name, resolved.model);
-                    let _ = ui_tx.send(UiEvent::ModelChanged(label));
+                    let _ = ui_tx.send(UiEvent::ModelChanged(label, resolved.context_window));
                 }
                 Err(e) => {
                     let _ = err_tx.send(UiEvent::Error(format!("/model {name}: {e}")));
@@ -640,7 +628,8 @@ fn run_tui_loop(
                         "yolo OFF — tool calls need confirmation"
                     });
                 }
-                UiEvent::ModelChanged(label) => {
+                UiEvent::ModelChanged(label, window) => {
+                    state.status.set_context(None, window);
                     state.set_provider_label(label.clone());
                     state.status.set_provider_model(label.clone());
                     state.notice(format!("switched to {label}"));

@@ -34,6 +34,26 @@ impl std::str::FromStr for OpenAiApi {
 }
 
 impl OpenAiApi {
+    /// Shared with MCP admission so the budget includes protocol wrappers.
+    pub(crate) fn wire_tool(self, schema: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::ChatCompletions => json!({"type":"function","function":schema}),
+            Self::Responses => {
+                let mut tool = schema.clone();
+                tool["type"] = json!("function");
+                tool
+            }
+            Self::AnthropicMessages => {
+                let mut tool = json!({"name":schema["name"],"input_schema":schema["parameters"]});
+                if let Some(description) = schema.get("description") {
+                    tool["description"] = description.clone();
+                }
+                tool
+            }
+        }
+    }
+
     pub(crate) fn defaults(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::AnthropicMessages => (
@@ -120,12 +140,8 @@ impl OpenAiProvider {
         });
         if !tools.is_empty() {
             // OpenAI tool schema: {"type":"function","function":{...}}.
-            body["tools"] = serde_json::Value::Array(
-                tools
-                    .iter()
-                    .map(|s| serde_json::json!({ "type": "function", "function": s }))
-                    .collect(),
-            );
+            body["tools"] =
+                serde_json::Value::Array(tools.iter().map(|s| self.api.wire_tool(s)).collect());
         }
         body
     }

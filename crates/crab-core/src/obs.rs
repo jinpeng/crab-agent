@@ -68,6 +68,15 @@ impl std::fmt::Display for LessonKind {
 #[serde(tag = "obs", rename_all = "snake_case")]
 pub enum ObsBody {
     TurnStart,
+    McpDiscovery {
+        servers: usize,
+        connected: usize,
+        catalog_tools: usize,
+        advertised: usize,
+        schema_bytes: usize,
+        skipped: usize,
+        connect_ms: u64,
+    },
     TurnEnd {
         stop_reason: crate::types::StopReason,
         interrupted: bool,

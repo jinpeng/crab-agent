@@ -117,6 +117,23 @@ pub fn build_traces(entries: &[SessionEntry]) -> Vec<Trace> {
                 // Compacted: a view-rewriting event — the trace spans are built
                 // from what actually ran, so nothing to record here.
                 ObsBody::Compacted { .. } => {}
+                ObsBody::McpDiscovery {
+                    servers,
+                    connected,
+                    catalog_tools,
+                    advertised,
+                    schema_bytes,
+                    skipped,
+                    connect_ms,
+                } => {
+                    if let Some(i) = current {
+                        traces[i].spans.push(SpanNode {
+                            label: "mcp discovery".into(),
+                            detail: format!("{connected}/{servers} connected, {advertised}/{catalog_tools} tools, {schema_bytes} bytes, {skipped} skipped, {connect_ms}ms connecting this turn"),
+                            duration_ms:None,usage:None,ok:true
+                        });
+                    }
+                }
                 // Lesson: a memory-view event, not a span of what ran.
                 ObsBody::Lesson { .. } => {}
             },

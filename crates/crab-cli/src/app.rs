@@ -1,15 +1,15 @@
 use anyhow::{Context, Result};
 use crab_core::agent::{Agent, AgentConfig};
+use crab_core::discovery::McpManager;
 use crab_core::gate::{Confirmer, PermissionGate};
-use crab_core::mcp::{McpClient, McpTool};
 use crab_core::provider::Provider;
 use crab_core::provider::openai::OpenAiProvider;
 use crab_core::session::Session;
 use crab_core::state::SessionState;
+#[cfg(test)]
 use crab_core::tool::ToolRegistry;
 use crab_core::tools::register_all;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 pub const BASE_PROMPT: &str = r#"You are crab, a coding agent. You have these tools: read, write, edit, bash, glob, grep, web_fetch.
 
@@ -35,8 +35,6 @@ pub struct AppConfig {
 pub struct Startup {
     pub agent: Agent,
     pub resolved: crab_core::config::ResolvedProvider,
-    /// Live MCP child processes: dropping this kills them, so it must outlive the run.
-    pub mcp_clients: Vec<Arc<McpClient>>,
     pub gate: PermissionGate,
     pub config: crab_core::config::Config,
     pub skills: Vec<crab_core::skills::Skill>,
@@ -145,10 +143,7 @@ pub fn with_lessons(system_prompt: String, cwd: &Path) -> String {
 
 /// Assemble a ready-to-run agent.
 ///
-/// The returned [`McpClient`]s are the live MCP children backing the MCP tools
-/// registered in the agent's registry. The caller **must** keep them alive for as
-/// long as the agent may call those tools, and **must** pass them to
-/// [`shutdown_mcp`] before exiting — plain drop leaks the child processes.
+/// Call `agent.shutdown_mcp()` before leaving the Tokio runtime.
 ///
 /// `confirmer` is optional: if `None`, the default behavior is used
 /// (--yolo, --print, or a simple terminal confirmer). Pass `Some(confirmer)`
@@ -182,17 +177,7 @@ pub async fn build_agent(
         // Fallback (shouldn't normally happen, but provide a safe default)
         PermissionGate::auto_deny()
     };
-    let mut tools = register_all(SessionState::default(), gate.clone());
-    // MCP servers come up before the session is created: a server that fails to
-    // start is only ever a warning, never a reason not to start crab.
-    let mcp_clients = attach_mcp_servers(
-        &config,
-        gate.clone(),
-        &mut tools,
-        resolved.mcp_allowlist.as_deref(),
-    )
-    .await;
-
+    let tools = register_all(SessionState::default(), gate.clone());
     let dir = sessions_dir(&cwd);
     let session = if continue_ {
         let latest = latest_session(&dir).context("no prior session to continue")?;
@@ -233,7 +218,7 @@ pub async fn build_agent(
     } else {
         Vec::new()
     };
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         provider,
         tools,
         session,
@@ -245,10 +230,10 @@ pub async fn build_agent(
             mcp_allowlist: resolved.mcp_allowlist.clone(),
         },
     );
+    agent.set_mcp_manager(build_mcp(&config, gate.clone(), &resolved).await);
     Ok(Startup {
         agent,
         resolved,
-        mcp_clients,
         gate,
         config,
         skills,
@@ -261,20 +246,6 @@ pub async fn build_agent(
             None
         },
     })
-}
-
-/// Politely shut down every MCP server: cancel each session (which reaps its
-/// child process) while the tokio runtime is still alive. Call after dropping the
-/// agent — its tool registry holds `Arc` clones of the clients, so `Arc::try_unwrap`
-/// only succeeds once the agent is gone. A still-shared client is reported and
-/// skipped: the process is exiting anyway.
-pub async fn shutdown_mcp(clients: Vec<Arc<McpClient>>) {
-    for client in clients {
-        match Arc::try_unwrap(client) {
-            Ok(client) => client.shutdown().await,
-            Err(_) => eprintln!("[crab] mcp: client still shared at exit; child may leak"),
-        }
-    }
 }
 
 /// Build a provider for the given profile name, resolving credentials the same
@@ -319,19 +290,7 @@ pub fn resolve_provider(
     }
 }
 
-/// Start (stdio) or connect to (remote HTTP) every enabled `[mcp.*]` server
-/// and register its tools into `tools`.
-///
-/// Returns the live clients, which the caller must hold for the lifetime of the
-/// run (see [`build_agent`]). Startup is best-effort by design: a connect or
-/// `tools/list` failure warns on stderr and skips that server, so one broken
-/// server cannot keep crab from starting.
-///
-/// Servers start in name order so the warnings a user sees are deterministic.
-/// Which `[mcp.*]` servers to start, in deterministic name order. An
-/// allowlist (from the provider profile) excludes everything else — excluded
-/// servers are not even spawned, which matters when a server is expensive to
-/// start or ships oversized tool schemas.
+/// Apply the profile before exposing any server metadata to the model.
 pub(crate) fn mcp_names_to_start<'a>(
     config: &'a crab_core::config::Config,
     allowlist: Option<&[String]>,
@@ -347,43 +306,22 @@ pub(crate) fn mcp_names_to_start<'a>(
     }
 }
 
-async fn attach_mcp_servers(
+pub(crate) async fn build_mcp(
     config: &crab_core::config::Config,
     gate: PermissionGate,
-    tools: &mut ToolRegistry,
-    allowlist: Option<&[String]>,
-) -> Vec<Arc<McpClient>> {
-    let mut clients = Vec::new();
-
-    for name in mcp_names_to_start(config, allowlist) {
-        let srv = &config.mcp[name];
-        if !srv.is_enabled() {
-            continue;
-        }
-        let client = match McpClient::connect(name, srv, gate.clone()).await {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("[crab] mcp server '{name}': connect failed: {e} (skipped)");
-                continue;
-            }
-        };
-        let listed = match client.list_tools().await {
-            Ok(listed) => listed,
-            Err(e) => {
-                eprintln!("[crab] mcp server '{name}': list_tools failed: {e} (skipped)");
-                continue;
-            }
-        };
-        // One Arc per server: every wrapper shares the same child process, so a
-        // server with five tools is still one process, one session.
-        let client = Arc::new(client);
-        for meta in &listed {
-            tools.register(Box::new(McpTool::new(client.clone(), name, meta)));
-        }
-        clients.push(client);
-    }
-
-    clients
+    resolved: &crab_core::config::ResolvedProvider,
+) -> McpManager {
+    let servers = mcp_names_to_start(config, resolved.mcp_allowlist.as_deref())
+        .into_iter()
+        .map(|n| (n.to_owned(), config.mcp[n].clone()))
+        .collect();
+    McpManager::new(
+        servers,
+        gate,
+        resolved.api,
+        config.profile(&resolved.provider_name),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -530,6 +468,11 @@ mod mcp_wiring_tests {
     use super::*;
     use crab_core::config::Config;
 
+    async fn attach(config: &Config) -> McpManager {
+        let (_, resolved) = resolve_provider(config, Some("mock")).unwrap();
+        build_mcp(config, PermissionGate::auto_approve(), &resolved).await
+    }
+
     fn built_in_registry() -> ToolRegistry {
         register_all(SessionState::default(), PermissionGate::auto_approve())
     }
@@ -546,11 +489,13 @@ command = "/nonexistent/crab-mcp-server-that-is-not-here"
 "#,
         )
         .unwrap();
-        let mut tools = built_in_registry();
-        let clients =
-            attach_mcp_servers(&config, PermissionGate::auto_approve(), &mut tools, None).await;
+        let clients = attach(&config).await;
 
-        assert!(clients.is_empty(), "a failed server must not be kept alive");
+        let tools = built_in_registry();
+        assert!(
+            clients.connected_count() == 0,
+            "a failed server must not be kept alive"
+        );
         for name in ["read", "write", "edit", "bash", "glob", "grep", "web_fetch"] {
             assert!(tools.contains(name), "missing built-in tool {name}");
         }
@@ -567,24 +512,15 @@ enabled = false
 "#,
         )
         .unwrap();
-        let mut tools = built_in_registry();
-        let clients =
-            attach_mcp_servers(&config, PermissionGate::auto_approve(), &mut tools, None).await;
-        assert!(clients.is_empty());
+        let clients = attach(&config).await;
+        assert_eq!(clients.connected_count(), 0);
     }
 
     /// No `[mcp.*]` sections at all: nothing to attach, no panic.
     #[tokio::test]
     async fn no_servers_configured_attaches_nothing() {
-        let mut tools = built_in_registry();
-        let clients = attach_mcp_servers(
-            &Config::default(),
-            PermissionGate::auto_approve(),
-            &mut tools,
-            None,
-        )
-        .await;
-        assert!(clients.is_empty());
+        let clients = attach(&Config::default()).await;
+        assert_eq!(clients.connected_count(), 0);
     }
 }
 

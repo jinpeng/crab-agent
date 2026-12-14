@@ -23,13 +23,7 @@ pub(super) fn request_body(model: &str, messages: &[Message], tools: &[Value]) -
     if !tools.is_empty() {
         body["tools"] = tools
             .iter()
-            .map(|schema| {
-                let mut tool = json!({"name":schema["name"],"input_schema":schema["parameters"]});
-                if let Some(description) = schema.get("description") {
-                    tool["description"] = description.clone();
-                }
-                tool
-            })
+            .map(|s| super::openai::OpenAiApi::AnthropicMessages.wire_tool(s))
             .collect();
     }
     body

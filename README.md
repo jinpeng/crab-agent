@@ -190,6 +190,9 @@ Provider fields:
 | `model` | string, optional | default model name sent to the API; required unless `models` is declared (a single `models` entry becomes the default automatically) |
 | `api_key` | string, optional | environment keys take priority |
 | `api` | string, optional | `chat_completions` (default), `responses`, or `anthropic_messages` (alias `messages`) |
+| `mcp_loading` | string, optional | `eager` (default) or `on_demand` |
+| `mcp_allowlist` | array of strings, optional | enabled servers this provider may use. Omit for all, use `[]` for none |
+| `mcp_schema_budget_bytes` | integer, optional | on-demand MCP schema budget per request (default 32768, minimum 4096) |
 | `context_window` | integer, optional | shown in the status line; enables "running out of window" warnings |
 | `models` | table, optional | extra selectable models; each entry may set `context_window` |
 
@@ -272,7 +275,8 @@ MCP server fields:
 | `command` | string | stdio: program to spawn. Exactly one of `command` / `url` |
 | `args` | array of strings | stdio: arguments (default: empty) |
 | `url` | string | remote: streamable HTTP endpoint. Exactly one of `command` / `url` |
-| `headers` | table of string→string | remote: extra HTTP headers on every request (e.g. `Authorization`). Headers the MCP transport owns (`Accept`, `Mcp-Session-Id`, …) are rejected at startup |
+| `headers` | table of string→string | remote: extra HTTP headers on every request (e.g. `Authorization`). Headers the MCP transport owns (`Accept`, `Mcp-Session-Id`, …) are rejected on connection |
+| `summary` | string, optional | short capability hint visible to the model before connection. Keep credentials out of this field |
 | `enabled` | boolean, optional | omitted means enabled; `false` skips the server entirely |
 | `env` | table of string→string | stdio: extra environment variables for the child process, layered **on top of** the inherited environment |
 
@@ -289,9 +293,44 @@ server named `brave` running `brave_web_search` shows up to the model as
 `brave__brave_web_search`. Several tools from one server share a single session
 (one child process, or one HTTP session).
 
-Server startup is best-effort: a server that fails to spawn or connect, or
-whose `tools/list` fails, prints a warning on stderr and is **skipped**. One
-broken MCP server never prevents `crab` from starting.
+### Load MCP tools on demand
+
+By default, `eager` connects to every enabled, allowed server at startup and
+sends all its tool definitions with each regular request. A failed server
+is skipped with a warning. For large catalogs, add these fields to an
+existing provider profile in `~/.crab/config.toml`:
+
+```toml
+[providers.openrouter]
+# Keep the existing base_url, model, api and credentials.
+mcp_loading = "on_demand"
+mcp_schema_budget_bytes = 32768
+# Optional: restrict discovery and connections to named servers.
+mcp_allowlist = ["brave"]
+```
+
+Set `summary = "Search the public web"` under the corresponding
+`[mcp.brave]` entry to help the model choose a server. The TUI and
+`crab -p` initially expose the built-ins and a single `mcp_search` tool.
+With an empty allowlist or no eligible servers, only built-ins appear.
+
+- Listing servers is local. Browsing or searching a named server opens
+  that connection and reads its tool catalog. Search uses names and
+  descriptions. The model can page through results or request an exact name.
+- A search activates up to three matches for the next model request. This
+  typically adds one model round trip. Calls use the usual permission gate.
+  Only tools advertised on that request can run.
+- Up to six searches and six active tools are allowed per user turn.
+  `replace=true` clears the selection before a new search. Each new turn
+  starts with an empty selection. Connections are reused until a model
+  switch or exit. Resuming a session restores history without activation.
+- The budget includes the search tool and protocol wrappers. A tool
+  exceeding the entire budget returns `schema_too_large` with its required
+  byte count. Raise the profile budget to use it. A `budget_full` result
+  means the current selection needs space. Schemas are never truncated.
+- `crab trace` shows connected servers, advertised tools and MCP schema bytes.
+  These bytes measure request size. The status bar still uses token counts
+  reported by the model service.
 
 ### Node-based servers behind a proxy
 
