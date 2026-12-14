@@ -114,7 +114,11 @@ is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-v0.8.0. It works, it self-builds, and it's published.
+v0.8.1 adds the Anthropic Messages API. Set `api = "anthropic_messages"`
+on a provider profile or use `CRAB_API=anthropic_messages`. The client
+sends a separate system prompt, streams text and tool arguments, and
+reports input, output, cache read, and cache creation tokens. A truncated
+stream interrupts the turn before any partial tool call can run.
 
 v0.8.0 adds the OpenAI Responses API alongside Chat Completions. Set
 `api = "responses"` on a provider profile (or `CRAB_API=responses`) to use
